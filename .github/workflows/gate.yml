@@ -18,6 +18,9 @@ jobs:
       run:
         shell: bash
     steps:
+      - name: checkout this repo (for test-baseline.txt)
+        uses: actions/checkout@v4
+
       - name: checkout the private source
         env:
           SRC_SRC: ${{ secrets.SRC_SRC }}
@@ -75,8 +78,10 @@ jobs:
           cat /tmp/failed.txt
           { echo "### failing files in this run ($n)"; sed 's/^/- /' /tmp/failed.txt; } >> "$GITHUB_STEP_SUMMARY"
 
-          if [ -f test-baseline.txt ]; then
-            grep -v '^[[:space:]]*$' test-baseline.txt | sed 's/[[:space:]]*$//' | sort -u > /tmp/base.txt
+          BASE_FILE="$GITHUB_WORKSPACE/test-baseline.txt"
+          if [ -f "$BASE_FILE" ]; then
+            echo "using baseline: $BASE_FILE"
+            grep -v '^[[:space:]]*$' "$BASE_FILE" | sed 's/[[:space:]]*$//' | sort -u > /tmp/base.txt
             comm -23 /tmp/failed.txt /tmp/base.txt > /tmp/new.txt
             echo "=== NEW failures (not in test-baseline.txt): $(wc -l < /tmp/new.txt)"
             cat /tmp/new.txt
@@ -87,7 +92,7 @@ jobs:
             fi
             echo "GATE OK: no new failures (only known baseline failures)"
           else
-            echo "::warning::no test-baseline.txt in the repo yet - printing the list only, nothing is enforced"
+            echo "::warning::no test-baseline.txt in the CI repo yet - printing the list only, nothing is enforced"
           fi
 
       - name: diagnose a flaky NEW failure (3 reruns each)

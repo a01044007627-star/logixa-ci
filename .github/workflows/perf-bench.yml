@@ -67,9 +67,22 @@ jobs:
         run: |
           set -uo pipefail
           flutter analyze lib test > /tmp/analyze.log 2>&1 || true
-          cat /tmp/analyze.log
-          { echo "## dart analyze"; echo '```'; tail -300 /tmp/analyze.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          if grep -qE 'error [•·]' /tmp/analyze.log; then
+          grep -E '^ *error [•·]' /tmp/analyze.log > /tmp/errors.log || true
+          echo "=== analyze errors: $(wc -l < /tmp/errors.log) ==="
+          cat /tmp/errors.log
+          echo "=== analyze summary ==="
+          tail -40 /tmp/analyze.log
+          {
+            echo "## analyze errors ($(wc -l < /tmp/errors.log))"
+            echo '```'
+            cat /tmp/errors.log
+            echo '```'
+            echo "## analyze summary"
+            echo '```'
+            tail -40 /tmp/analyze.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -s /tmp/errors.log ]; then
             echo "::error::dart analyze found errors - the test was not run"
             exit 1
           fi

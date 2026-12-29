@@ -1,0 +1,74 @@
+name: perf-bench
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: 'commit sha to benchmark (must exist in a01044007627-star/logixa)'
+        required: true
+      file:
+        description: 'test file path inside the repo'
+        required: true
+        default: 'test/perf_screens_bench_test.dart'
+      repo:
+        description: 'private source repo (owner/name) the token can read'
+        required: true
+        default: 'a01044007627-star/logixa'
+
+permissions:
+  contents: read
+
+jobs:
+  bench:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: checkout the private source
+        env:
+          SRC_SRC: ${{ secrets.SRC_SRC }}
+          SHA: ${{ inputs.sha }}
+        run: |
+          set -uo pipefail
+          if [ -z "$SRC_SRC" ]; then echo "::error::SRC_SRC missing"; exit 1; fi
+          git clone --no-checkout "https://x-access-token:$SRC_SRC@github.com/${{ inputs.repo }}.git" src || exit 1
+          cd src
+          if ! git cat-file -e "$SHA^{commit}" 2> /tmp/err.txt; then
+            echo "COMMIT NOT FOUND: $SHA"; cat /tmp/err.txt
+            echo "::error::commit $SHA is not reachable"
+            exit 1
+          fi
+          FULL=$(git rev-parse "$SHA^{commit}")
+          git checkout "$FULL" || exit 1
+          echo "commit: $(git rev-parse HEAD)"
+          grep -E '^version:' pubspec.yaml | head -1
+          test -f "${{ inputs.file }}" || { echo "::error::test file missing: ${{ inputs.file }}"; exit 1; }
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: pub get
+        working-directory: src
+        run: flutter pub get
+
+      - name: machine info
+        run: |
+          nproc
+          free -m
+          flutter --version
+
+      - name: run the bench
+        working-directory: src
+        run: |
+          set -o pipefail
+          flutter test "${{ inputs.file }}" --reporter expanded 2>&1 | tee /tmp/bench.log
+          {
+            echo "## bench output"
+            echo '```'
+            cat /tmp/bench.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

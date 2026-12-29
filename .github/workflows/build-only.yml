@@ -9,6 +9,10 @@ on:
       dir:
         description: 'version dir label for the installer name, e.g. 543'
         required: true
+      repo:
+        description: 'private source repo (owner/name) the token can read'
+        required: true
+        default: 'a01044007627-star/logixa'
 
 permissions:
   contents: read

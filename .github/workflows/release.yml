@@ -328,9 +328,9 @@ jobs:
               sleep 10
             done
             if [ "$code" != "200" ] || [ "$size" != "$want" ]; then echo "MISMATCH $rel $code $size vs $want"; bad=1; else echo "ok $rel $size"; fi
-          # CNAME is a surge control file: surge applies it as the domain and does not serve it over HTTP,
-          # so it is never in the published file list. Everything else must match byte for byte.
-          done < <(find pub -type f ! -name CNAME | sort)
+          # CNAME and .surge/* are surge control files: surge applies them and never serves them over HTTP,
+          # so they are never in the published file list. Everything else must match byte for byte.
+          done < <(find pub -type f ! -name CNAME ! -path '*/.surge/*' | sort)
           [ "$bad" = "0" ] || { echo "::error::published site does not match"; exit 1; }
           echo "$LIVE/$DIR/install-$DIR.bat" >> "$GITHUB_STEP_SUMMARY"
           cat zip.sha256 >> "$GITHUB_STEP_SUMMARY"

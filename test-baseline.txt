@@ -1,5 +1,10 @@
-test/config_cloud_target_test.dart
+test/account_scope_113_test.dart
+test/background_drain_policy_test.dart
+test/balance_not_synced_111_test.dart
+test/batch_upload_125_test.dart
+test/cloud_rebuild_115_test.dart
 test/critical_tables_chart_181_test.dart
+test/dashboard_load_526_test.dart
 test/employee_payment_bar_104_test.dart
 test/item_inquiry_inline_test.dart
 test/item_settlements_screenshot_test.dart
@@ -7,6 +12,8 @@ test/monitoring_dashboard_golden_test.dart
 test/open_pull_delta_121_test.dart
 test/pending_postings_screenshots_test.dart
 test/perf_save_invoice_test.dart
+test/permissions_mouse_test.dart
+test/pull_3_5_58_test.dart
 test/pull_cursor_no_advance_test.dart
 test/regression_guards_test.dart
 test/release_retry_missing_tenant_test.dart
@@ -14,6 +21,7 @@ test/release_sync_end_to_end_test.dart
 test/release_sync_wire_items_incomplete_test.dart
 test/release_sync_wire_partial_items_test.dart
 test/release_sync_wire_process_queue_test.dart
+test/sales_list_cloud_total_136_test.dart
 test/settlements_design_mock_test.dart
 test/shift_close_consolidated_entry_test.dart
 test/simple_item_form_view_test.dart

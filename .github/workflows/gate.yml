@@ -1,0 +1,105 @@
+name: gate
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: 'commit sha to check (must exist in a01044007627-star/logixa)'
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: checkout the private source
+        env:
+          SRC_SRC: ${{ secrets.SRC_SRC }}
+          SHA: ${{ inputs.sha }}
+        run: |
+          set +e
+          set -uo pipefail
+          if [ -z "$SRC_SRC" ]; then echo "::error::SRC_SRC missing"; exit 1; fi
+          git clone --no-checkout --quiet "https://x-access-token:$SRC_SRC@github.com/a01044007627-star/logixa.git" src || exit 1
+          cd src || exit 1
+          if ! git cat-file -e "$SHA^{commit}" 2> /tmp/err.txt; then
+            echo "COMMIT NOT FOUND in a01044007627-star/logixa: $SHA"; cat /tmp/err.txt; exit 1
+          fi
+          FULL=$(git rev-parse "$SHA^{commit}")
+          git checkout "$FULL" || exit 1
+          test "$(git rev-parse HEAD)" = "$FULL" || { echo "::error::HEAD mismatch"; exit 1; }
+          echo "commit: $(git rev-parse HEAD)"
+          grep -E '^version:' pubspec.yaml | head -1
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.44.9'
+          channel: stable
+          cache: true
+
+      - name: write the live cloud config
+        working-directory: src
+        run: |
+          set -euo pipefail
+          cat > assets/config.json <<'CFG'
+          {
+            "supabaseUrl": "https://zfkyjjrxtxqsmqpirjmx.supabase.co",
+            "supabaseAnonKey": "sb_publishable_GV5-puQ4lbiWDznm3l2UUQ_qwEX8JXA",
+            "powerSyncUrl": "",
+            "backupSupabaseUrl": "",
+            "backupSupabaseAnonKey": ""
+          }
+          CFG
+
+      - name: full test suite (whole test/ directory)
+        working-directory: src
+        run: |
+          set +e
+          set -uo pipefail
+          flutter config --enable-web
+          flutter pub get || exit 1
+          ls -l test || true
+          echo "=== flutter test (full suite) ==="
+          flutter test -r expanded 2>&1 | tee /tmp/full.log
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" != "0" ]; then
+            echo "::error::FULL TEST SUITE FAILED (rc=$rc)"
+            grep -oE 'test/[^ ]+\.dart' /tmp/full.log | sort -u || true
+            exit 1
+          fi
+          echo "FULL TEST SUITE PASSED" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: diagnose a flaky test (3 reruns of each failing file)
+        if: failure()
+        working-directory: src
+        run: |
+          set +e
+          files=$(grep -oE 'test/[^ ]+\.dart' /tmp/full.log 2>/dev/null | sort -u)
+          if [ -z "$files" ]; then echo "could not tell which file failed"; exit 0; fi
+          for f in $files; do
+            [ -f "$f" ] || continue
+            pass=0; fail=0
+            for i in 1 2 3; do
+              echo "=== rerun $i of 3: $f"
+              if flutter test "$f" -r expanded; then pass=$((pass+1)); else fail=$((fail+1)); fi
+            done
+            echo "FLAKY-CHECK $f passed=$pass/3"
+          done
+
+      - name: compile only (web release, nothing published)
+        working-directory: src
+        run: |
+          set -euo pipefail
+          flutter build web --release --base-href / \
+            --dart-define=APP_VERSION=gate \
+            --dart-define=SUPABASE_URL=https://zfkyjjrxtxqsmqpirjmx.supabase.co \
+            --dart-define=SUPABASE_ANON_KEY=sb_publishable_GV5-puQ4lbiWDznm3l2UUQ_qwEX8JXA
+          test -s build/web/main.dart.js || { echo "::error::main.dart.js missing or empty"; exit 1; }
+          echo "main.dart.js bytes: $(wc -c < build/web/main.dart.js)"
+          echo "COMPILE OK - nothing published" >> "$GITHUB_STEP_SUMMARY"

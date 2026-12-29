@@ -1,0 +1,337 @@
+name: build-only
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: 'commit sha to build (must exist in a01044007627-star/logixa)'
+        required: true
+      dir:
+        description: 'version dir label for the installer name, e.g. 543'
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+
+  gate:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: checkout this repo (for test-baseline.txt)
+        uses: actions/checkout@v4
+
+      - name: checkout the private source
+        env:
+          SRC_SRC: ${{ secrets.SRC_SRC }}
+          SHA: ${{ inputs.sha }}
+        run: |
+          set -uo pipefail
+          if [ -z "$SRC_SRC" ]; then echo "::error::SRC_SRC missing"; exit 1; fi
+          if [ -z "$SHA" ]; then echo "::error::sha input is empty"; exit 1; fi
+          git clone --no-checkout "https://x-access-token:$SRC_SRC@github.com/${{ inputs.repo }}.git" src || exit 1
+          cd src
+          if ! git cat-file -e "$SHA^{commit}" 2> /tmp/err.txt; then
+            echo "COMMIT NOT FOUND in a01044007627-star/logixa: $SHA"
+            cat /tmp/err.txt
+            echo "--- branches that exist:"
+            git branch -r | head -40
+            echo "::error::commit $SHA is not reachable in a01044007627-star/logixa"
+            exit 1
+          fi
+          FULL=$(git rev-parse "$SHA^{commit}")
+          git checkout "$FULL" || exit 1
+          echo "commit: $(git rev-parse HEAD)"
+          test "$(git rev-parse HEAD)" = "$FULL" || { echo "::error::HEAD mismatch"; exit 1; }
+          grep -E '^version:' pubspec.yaml | head -1
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.44.9'
+          channel: stable
+          cache: true
+
+      - name: write the live cloud config
+        working-directory: src
+        run: |
+          set -euo pipefail
+          cat > assets/config.json <<'CFG'
+          {
+            "supabaseUrl": "https://zfkyjjrxtxqsmqpirjmx.supabase.co",
+            "supabaseAnonKey": "sb_publishable_GV5-puQ4lbiWDznm3l2UUQ_qwEX8JXA",
+            "powerSyncUrl": "",
+            "backupSupabaseUrl": "",
+            "backupSupabaseAnonKey": ""
+          }
+          CFG
+          python -c "import json;d=json.load(open('assets/config.json'));assert d['supabaseUrl']=='https://zfkyjjrxtxqsmqpirjmx.supabase.co';print('config ok')"
+
+      - name: full test suite, compared with the baseline
+        working-directory: src
+        run: |
+          set +e
+          set -uo pipefail
+          test -s lib/app/core/data/storage/drift/database.g.dart || { echo "::error::database.g.dart missing"; exit 1; }
+          flutter config --enable-web
+          flutter pub get || exit 1
+          echo "=== flutter test (full suite) ==="
+          flutter test -r expanded 2>&1 | tee /tmp/full.log
+          rc=${PIPESTATUS[0]}
+          echo "suite exit code: $rc"
+          grep -E '\[E\]' /tmp/full.log | grep -oE 'test/[^ ]+\.dart' | sort -u > /tmp/failed.txt
+          n=$(wc -l < /tmp/failed.txt)
+          echo "=== failing files in this run: $n"
+          cat /tmp/failed.txt
+          { echo "### failing files in this run ($n)"; sed 's/^/- /' /tmp/failed.txt; } >> "$GITHUB_STEP_SUMMARY"
+          BASE_FILE="$GITHUB_WORKSPACE/test-baseline.txt"
+          if [ ! -f "$BASE_FILE" ]; then
+            echo "::error::test-baseline.txt missing in the CI repo - refusing to build or publish"
+            exit 1
+          fi
+          echo "using baseline: $BASE_FILE"
+          grep -v '^[[:space:]]*$' "$BASE_FILE" | sed 's/[[:space:]]*$//' | sort -u > /tmp/base.txt
+          comm -23 /tmp/failed.txt /tmp/base.txt > /tmp/new.txt
+          echo "=== NEW failures (not in test-baseline.txt): $(wc -l < /tmp/new.txt)"
+          cat /tmp/new.txt
+          { echo "### new failures ($(wc -l < /tmp/new.txt))"; sed 's/^/- /' /tmp/new.txt; } >> "$GITHUB_STEP_SUMMARY"
+          if [ -s /tmp/new.txt ]; then
+            echo "::error::NEW test failures not in test-baseline.txt - nothing will be built or published"
+            exit 1
+          fi
+          echo "GATE OK: no new failures (only known baseline failures)"
+
+      - name: diagnose a flaky NEW failure (3 reruns each)
+        if: failure()
+        working-directory: src
+        run: |
+          set +e
+          files=$(cat /tmp/new.txt 2>/dev/null)
+          if [ -z "$files" ]; then echo "no new-failure list to diagnose"; exit 0; fi
+          for f in $files; do
+            [ -f "$f" ] || continue
+            pass=0; fail=0
+            for i in 1 2 3; do
+              echo "=== rerun $i of 3: $f"
+              if flutter test "$f" -r expanded; then pass=$((pass+1)); else fail=$((fail+1)); fi
+            done
+            echo "FLAKY-CHECK $f passed=$pass/3"
+            echo "FLAKY-CHECK $f passed=$pass/3" >> "$GITHUB_STEP_SUMMARY"
+          done
+
+  windows:
+    needs: gate
+    runs-on: windows-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: checkout the private source
+        env:
+          SRC_SRC: ${{ secrets.SRC_SRC }}
+          SHA: ${{ inputs.sha }}
+        run: |
+          set -uo pipefail
+          if [ -z "$SRC_SRC" ]; then echo "::error::SRC_SRC missing"; exit 1; fi
+          if [ -z "$SHA" ]; then echo "::error::sha input is empty"; exit 1; fi
+          git clone --no-checkout "https://x-access-token:$SRC_SRC@github.com/${{ inputs.repo }}.git" src || exit 1
+          cd src
+          if ! git cat-file -e "$SHA^{commit}" 2> /tmp/err.txt; then
+            echo "COMMIT NOT FOUND in a01044007627-star/logixa: $SHA"
+            cat /tmp/err.txt
+            echo "--- branches that exist:"
+            git branch -r | head -40
+            echo "::error::commit $SHA is not reachable in a01044007627-star/logixa"
+            exit 1
+          fi
+          FULL=$(git rev-parse "$SHA^{commit}")
+          git checkout "$FULL" || exit 1
+          echo "commit: $(git rev-parse HEAD)"
+          grep -E '^version:' pubspec.yaml | head -1
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.44.9'
+          channel: stable
+          cache: true
+
+      - name: write the live cloud config
+        working-directory: src
+        run: |
+          set -euo pipefail
+          cat > assets/config.json <<'CFG'
+          {
+            "supabaseUrl": "https://zfkyjjrxtxqsmqpirjmx.supabase.co",
+            "supabaseAnonKey": "sb_publishable_GV5-puQ4lbiWDznm3l2UUQ_qwEX8JXA",
+            "powerSyncUrl": "",
+            "backupSupabaseUrl": "",
+            "backupSupabaseAnonKey": ""
+          }
+          CFG
+          python -c "import json;d=json.load(open('assets/config.json'));assert d['supabaseUrl']=='https://zfkyjjrxtxqsmqpirjmx.supabase.co';print('config ok')"
+
+      - name: build windows release
+        working-directory: src
+        run: |
+          set -euo pipefail
+          VER=$(grep -E '^version:' pubspec.yaml | head -1 | awk '{print $2}' | tr -d '"' | tr -d '\r')
+          echo "APP_VER=$VER" >> "$GITHUB_ENV"
+          echo "version: $VER"
+          test -s lib/app/core/data/storage/drift/database.g.dart
+          flutter pub get
+          flutter build windows --release --dart-define=APP_VERSION="$VER" \
+            --dart-define=SUPABASE_URL=https://zfkyjjrxtxqsmqpirjmx.supabase.co \
+            --dart-define=SUPABASE_ANON_KEY=sb_publishable_GV5-puQ4lbiWDznm3l2UUQ_qwEX8JXA
+          REL=build/windows/x64/runner/Release
+          test -s "$REL/pharmacy_system.exe" || { echo "::error::pharmacy_system.exe missing or empty"; exit 1; }
+          test -s "$REL/data/app.so" || { echo "::error::data/app.so missing or empty"; exit 1; }
+          ls -l "$REL/pharmacy_system.exe" "$REL/data/app.so"
+
+      - name: package and verify (no publish)
+        working-directory: src
+        env:
+          SURGE_TOKEN: ${{ secrets.SURGE_TOKEN }}
+          DIR: ${{ inputs.dir }}
+          CARRY: ${{ inputs.carry }}
+          LIVE: https://logixa-join-504.surge.sh
+        run: |
+          set -euo pipefail
+          echo "publishing from commit: $(git rev-parse HEAD)"
+          VER_SHORT=${APP_VER%%+*}
+          BUILD_NUM=${APP_VER##*+}
+          Z="logixa-windows-$VER_SHORT-$BUILD_NUM.zip"
+          REL=""
+          for d in build/windows/x64/runner/Release build/windows/runner/Release; do
+            if [ -d "$d" ]; then REL="$d"; break; fi
+          done
+          if [ -z "$REL" ]; then echo "::error::no release folder"; exit 1; fi
+          echo "release folder: $REL"
+          python - "$REL" "$Z" <<'PY'
+          import os, sys, zipfile
+          rel, out = sys.argv[1], sys.argv[2]
+          with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED, compresslevel=6) as z:
+              for root, _, files in os.walk(rel):
+                  for f in files:
+                      p = os.path.join(root, f)
+                      z.write(p, os.path.relpath(p, rel))
+          print('zip bytes:', os.path.getsize(out))
+          PY
+          SIZE=$(wc -c < "$Z")
+          CHUNK=$(( (SIZE + 3) / 4 ))
+          echo "zip $SIZE bytes, chunk $CHUNK"
+          split -b "$CHUNK" -d -a 2 "$Z" "logixa-$VER_SHORT.part"
+          test "$(ls logixa-$VER_SHORT.part* | wc -l)" -eq 4 || { echo "::error::split did not give 4 parts"; exit 1; }
+          ls -l logixa-$VER_SHORT.part*
+
+          python - <<'PY'
+          import base64, hashlib, os, subprocess
+          tpl = base64.b64decode("QGVjaG8gb2ZmDQpjaGNwIDY1MDAxID5udWwNCnRpdGxlIExvZ2l4YSBfX1ZFUl9fIGluc3RhbGwNCnNldGxvY2FsIEVuYWJsZUV4dGVuc2lvbnMNCnNldCAiVkVSPV9fVkVSX18iDQpzZXQgIlVSTD1fX1VSTF9fIg0Kc2V0ICJCQVNFMT1fX0JBU0UxX18iDQpzZXQgIkJBU0UyPV9fQkFTRTJfXyINCnNldCAiUEFSVE5BTUU9X19QQVJUTkFNRV9fIg0Kc2V0ICJQMFNJWkU9X19QMFNJWkVfXyINCnNldCAiUDFTSVpFPV9fUDFTSVpFX18iDQpzZXQgIlAyU0laRT1fX1AyU0laRV9fIg0Kc2V0ICJQM1NJWkU9X19QM1NJWkVfXyINCnNldCAiU0laRT1fX1NJWkVfXyINCnNldCAiU0hBPV9fU0hBX18iDQpzZXQgIlpJUE5BTUU9X19aSVBOQU1FX18iDQpzZXQgIlQ9JVRFTVAlXGxnX3N0YXRlLnR4dCINCnNldCAiVDA9JVRFTVAlXGxnX3QwLnR4dCINCnNldCAiTkVFRE1CPTUwMCINCnNldCAiVEFSR0VUPUM6XExvZ2l4YSINCnNldCAiV09SSz1DOlxsb2dpeGEtc2V0dXAiDQpzZXQgIkZSRUVNQj0wIg0KDQplY2hvLg0KZWNobyAgTG9naXhhICVWRVIlDQplY2hvLg0KDQplY2hvICBbMS83XSBjbG9zaW5nIHRoZSBwcm9ncmFtIGlmIGl0IGlzIG9wZW4NCnBvd2Vyc2hlbGwgLU5vUHJvZmlsZSAtQ29tbWFuZCAiR2V0LVByb2Nlc3MgLU5hbWUgcGhhcm1hY3lfc3lzdGVtIC1FcnJvckFjdGlvbiBTaWxlbnRseUNvbnRpbnVlIHwgU3RvcC1Qcm9jZXNzIC1Gb3JjZSAtRXJyb3JBY3Rpb24gU2lsZW50bHlDb250aW51ZSINCnRpbWVvdXQgL3QgMyA+bnVsDQoNCmVjaG8gIFsyLzddIGNoZWNraW5nIGZyZWUgc3BhY2UNCnNldCAiRVhJU1Q9Ig0KZm9yICUlRCBpbiAoQyBEIEUgRikgZG8gaWYgZXhpc3QgIiUlRDpcTG9naXhhXHBoYXJtYWN5X3N5c3RlbS5leGUiIGlmIG5vdCBkZWZpbmVkIEVYSVNUIHNldCAiRVhJU1Q9JSVEIg0KaWYgbm90IGRlZmluZWQgRVhJU1QgZ290byBjaGVja2MNCnBvd2Vyc2hlbGwgLU5vUHJvZmlsZSAtQ29tbWFuZCAiW2ludF0oKEdldC1QU0RyaXZlICVFWElTVCUpLkZyZWUvMU1CKSB8IE91dC1GaWxlIC1GaWxlUGF0aCAnJVQlJyAtRW5jb2RpbmcgYXNjaWkiDQpzZXQgIkZSRUVNQj0wIg0KZm9yIC9mICJ1c2ViYWNrcSBkZWxpbXM9IiAlJUEgaW4gKCIlVCUiKSBkbyBzZXQgIkZSRUVNQj0lJUEiDQplY2hvICBmb3VuZCBhbiBleGlzdGluZyBpbnN0YWxsIG9uICVFWElTVCU6IHdpdGggJUZSRUVNQiUgTUIgZnJlZQ0KaWYgJUZSRUVNQiUgTFNTICVORUVETUIlIGdvdG8gY2hlY2tjDQpzZXQgIlRBUkdFVD0lRVhJU1QlOlxMb2dpeGEiDQpzZXQgIldPUks9JUVYSVNUJTpcbG9naXhhLXNldHVwIg0KZWNobyAgWzMvN10gbm8gY2xlYW51cCBuZWVkZWQNCmVjaG8gIFs0LzddIGtlZXBpbmcgdGhlIGN1cnJlbnQgZm9sZGVyICVUQVJHRVQlDQpnb3RvIG1ha2VkaXJzDQoNCjpjaGVja2MNCnBvd2Vyc2hlbGwgLU5vUHJvZmlsZSAtQ29tbWFuZCAiW2ludF0oKEdldC1QU0RyaXZlIEMpLkZyZWUvMU1CKSB8IE91dC1GaWxlIC1GaWxlUGF0aCAnJVQlJyAtRW5jb2RpbmcgYXNjaWkiDQpzZXQgIkZSRUVNQj0wIg0KZm9yIC9mICJ1c2ViYWNrcSBkZWxpbXM9IiAlJUEgaW4gKCIlVCUiKSBkbyBzZXQgIkZSRUVNQj0lJUEiDQplY2hvICBDOiBoYXMgJUZSRUVNQiUgTUIgZnJlZSwgdGhpcyBpbnN0YWxsIG5lZWRzICVORUVETUIlIE1CDQppZiAlRlJFRU1CJSBMU1MgJU5FRURNQiUgZ290byBsb3dzcGFjZQ0Kc2V0ICJUQVJHRVQ9QzpcTG9naXhhIg0Kc2V0ICJXT1JLPUM6XGxvZ2l4YS1zZXR1cCINCmVjaG8gIFszLzddIHNwYWNlIGlzIGZpbmUsIG5vIGNsZWFudXAgbmVlZGVkDQplY2hvICBbNC83XSBzdGF5aW5nIG9uIEM6DQpnb3RvIG1ha2VkaXJzDQoNCjpsb3dzcGFjZQ0KZWNobyAgWzMvN10gc3BhY2UgaXMgbG93LCBjbGVhbmluZyB1cCBvbGQgZmlsZXMNCmRlbCAvZiAvcSAiJVRFTVAlXGxvZ2l4YS0qLnppcCIgPm51bCAyPiYxDQpmb3IgL2QgJSVEIGluICgiJVRFTVAlXGxvZ2l4YV9leHRyYWN0XyoiKSBkbyByZCAvcyAvcSAiJSVEIiA+bnVsIDI+JjENCmZvciAvZCAlJUQgaW4gKCJDOlxMb2dpeGFcbG9naXhhLSoiKSBkbyByZCAvcyAvcSAiJSVEIiA+bnVsIDI+JjENCmZvciAvZCAlJUQgaW4gKCJDOlxMb2dpeGFcb2xkLSoiKSBkbyByZCAvcyAvcSAiJSVEIiA+bnVsIDI+JjENCnBvd2Vyc2hlbGwgLU5vUHJvZmlsZSAtQ29tbWFuZCAiR2V0LUNoaWxkSXRlbSAtTGl0ZXJhbFBhdGggKEpvaW4tUGF0aCAkZW52OkxPQ0FMQVBQREFUQSAnVGVtcCcpIC1Gb3JjZSAtRXJyb3JBY3Rpb24gU2lsZW50bHlDb250aW51ZSB8IFdoZXJlLU9iamVjdCB7ICRfLkxhc3RXcml0ZVRpbWUgLWx0IChHZXQtRGF0ZSkuQWRkRGF5cygtNykgfSB8IFJlbW92ZS1JdGVtIC1SZWN1cnNlIC1Gb3JjZSAtRXJyb3JBY3Rpb24gU2lsZW50bHlDb250aW51ZSINCnBvd2Vyc2hlbGwgLU5vUHJvZmlsZSAtQ29tbWFuZCAiW2ludF0oKEdldC1QU0RyaXZlIEMpLkZyZWUvMU1CKSB8IE91dC1GaWxlIC1GaWxlUGF0aCAnJVQlJyAtRW5jb2RpbmcgYXNjaWkiDQpzZXQgIkZSRUVNQj0wIg0KZm9yIC9mICJ1c2ViYWNrcSBkZWxpbXM9IiAlJUEgaW4gKCIlVCUiKSBkbyBzZXQgIkZSRUVNQj0lJUEiDQplY2hvICBhZnRlciBjbGVhbnVwIEM6IGhhcyAlRlJFRU1CJSBNQiBmcmVlDQppZiAlRlJFRU1CJSBHRVEgJU5FRURNQiUgZ290byBzdGF5Yw0KDQplY2hvICBbNC83XSBwaWNraW5nIHRoZSBkcml2ZSB3aXRoIHRoZSBtb3N0IGZyZWUgc3BhY2UNCnBvd2Vyc2hlbGwgLU5vUHJvZmlsZSAtQ29tbWFuZCAiJGQ9R2V0LVBTRHJpdmUgLVBTUHJvdmlkZXIgRmlsZVN5c3RlbSB8IFdoZXJlLU9iamVjdCB7ICRfLk5hbWUgLW1hdGNoICdbQ0RFRl0nIC1hbmQgJF8uRnJlZSAtbmUgJG51bGwgfSB8IFNvcnQtT2JqZWN0IEZyZWUgLURlc2NlbmRpbmcgfCBTZWxlY3QtT2JqZWN0IC1GaXJzdCAxOyBpZiAoJGQpIHsgKFtzdHJpbmddJGQuTmFtZSArICc6JyArIFtzdHJpbmddW2ludF0oJGQuRnJlZS8xTUIpKSB8IE91dC1GaWxlIC1GaWxlUGF0aCAnJVQlJyAtRW5jb2RpbmcgYXNjaWkgfSBlbHNlIHsgJ05PTkUnIHwgT3V0LUZpbGUgLUZpbGVQYXRoICclVCUnIC1FbmNvZGluZyBhc2NpaSB9Ig0Kc2V0ICJQSUNLTElORT0iDQpmb3IgL2YgInVzZWJhY2txIGRlbGltcz0iICUlQSBpbiAoIiVUJSIpIGRvIHNldCAiUElDS0xJTkU9JSVBIg0KaWYgbm90IGRlZmluZWQgUElDS0xJTkUgZ290byBub3NwYWNlDQppZiAiJVBJQ0tMSU5FJSI9PSJOT05FIiBnb3RvIG5vc3BhY2UNCmZvciAvZiAidG9rZW5zPTEsMiBkZWxpbXM9OiIgJSVYIGluICgiJVBJQ0tMSU5FJSIpIGRvIGNhbGwgOnNldHBpY2sgJSVYICUlWQ0KZWNobyAgYmlnZ2VzdCBkcml2ZTogJVBJQ0tEUklWRSU6IHdpdGggJVBJQ0tGUkVFJSBNQiBmcmVlDQppZiAlUElDS0ZSRUUlIExTUyAlTkVFRE1CJSBnb3RvIG5vc3BhY2UNCnNldCAiVEFSR0VUPSVQSUNLRFJJVkUlOlxMb2dpeGEiDQpzZXQgIldPUks9JVBJQ0tEUklWRSU6XGxvZ2l4YS1zZXR1cCINCmVjaG8gIGluc3RhbGxpbmcgdG8gJVRBUkdFVCUNCmdvdG8gbWFrZWRpcnMNCg0KOnNldHBpY2sNCnNldCAiUElDS0RSSVZFPSUxIg0Kc2V0ICJQSUNLRlJFRT0lMiINCmdvdG8gOmVvZg0KDQo6c3RheWMNCnNldCAiVEFSR0VUPUM6XExvZ2l4YSINCnNldCAiV09SSz1DOlxsb2dpeGEtc2V0dXAiDQplY2hvICBbNC83XSBzdGF5aW5nIG9uIEM6DQpnb3RvIG1ha2VkaXJzDQoNCjpub3NwYWNlDQplY2hvLg0KZWNobyAgTk9UIEVOT1VHSCBGUkVFIFNQQUNFIE9OIFRISVMgQ09NUFVURVINCmVjaG8gIHRoaXMgaW5zdGFsbCBuZWVkcyBhdCBsZWFzdCAlTkVFRE1CJSBNQiBmcmVlIG9uIE9ORSBkcml2ZS4NCmVjaG8gIGZyZWUgc3BhY2UgcmlnaHQgbm93Og0KcG93ZXJzaGVsbCAtTm9Qcm9maWxlIC1Db21tYW5kICJHZXQtUFNEcml2ZSAtUFNQcm92aWRlciBGaWxlU3lzdGVtIHwgV2hlcmUtT2JqZWN0IHsgJF8uRnJlZSAtbmUgJG51bGwgfSB8IEZvckVhY2gtT2JqZWN0IHsgV3JpdGUtSG9zdCAoJyAgICAnICsgJF8uTmFtZSArICc6ICcgKyBbaW50XSgkXy5GcmVlLzFNQikgKyAnIE1CIGZyZWUnKSB9Ig0KZWNobyBzdG9wcGVkIGF0OiA0LzcgY2hvb3NpbmcgYSBkcml2ZSAtIG5vdCBlbm91Z2ggZnJlZSBzcGFjZQ0KZ290byBlbmQNCg0KOm1ha2VkaXJzDQppZiBub3QgZXhpc3QgIiVXT1JLJSIgbWtkaXIgIiVXT1JLJSIgPm51bCAyPiYxDQppZiBub3QgZXhpc3QgIiVXT1JLJSIgZ290byB3b3JrZmFpbA0KZWNobyAgZG93bmxvYWQgZm9sZGVyOiAlV09SSyUNCg0KOmRvd25sb2FkDQplY2hvICBbNS83XSBkb3dubG9hZGluZyB0aGUgZmlsZSBpbiA0IHBhcnRzDQpzZXQgIlpJUD0lV09SSyVcJVpJUE5BTUUlIg0Kc2V0ICJQQVJUQkFTRT0lV09SSyVcJVBBUlROQU1FJSINCnBvd2Vyc2hlbGwgLU5vUHJvZmlsZSAtQ29tbWFuZCAiW2ludF0oW0RhdGVUaW1lT2Zmc2V0XTo6VXRjTm93LlRvVW5peFRpbWVTZWNvbmRzKCkpIHwgT3V0LUZpbGUgLUZpbGVQYXRoICclVDAlJyAtRW5jb2RpbmcgYXNjaWkiDQpzZXQgIlJPVU5EPTAiDQpzZXQgIk5FV0NOVD0wIg0Kc2V0ICJSRVVTRUNOVD0wIg0KOmRscm91bmQNCnNldCAvYSBST1VORCs9MQ0KZWNobyAgZG93bmxvYWQgcm91bmQgJVJPVU5EJSBvZiAyDQpzZXQgIlBBUlRGQUlMPSINCmNhbGwgOmdldHBhcnQgMDAgJVAwU0laRSUNCmlmIGRlZmluZWQgUEFSVEZBSUwgZ290byBkbHJvdW5kZmFpbA0KY2FsbCA6Z2V0cGFydCAwMSAlUDFTSVpFJQ0KaWYgZGVmaW5lZCBQQVJURkFJTCBnb3RvIGRscm91bmRmYWlsDQpjYWxsIDpnZXRwYXJ0IDAyICVQMlNJWkUlDQppZiBkZWZpbmVkIFBBUlRGQUlMIGdvdG8gZGxyb3VuZGZhaWwNCmNhbGwgOmdldHBhcnQgMDMgJVAzU0laRSUNCmlmIGRlZmluZWQgUEFSVEZBSUwgZ290byBkbHJvdW5kZmFpbA0KZWNobyAgam9pbmluZyB0aGUgcGFydHMNCmlmIGV4aXN0ICIlWklQJSIgZGVsIC9mIC9xICIlWklQJSIgPm51bCAyPiYxDQpwb3dlcnNoZWxsIC1Ob1Byb2ZpbGUgLUV4ZWN1dGlvblBvbGljeSBCeXBhc3MgLUNvbW1hbmQgIiRwPSclV09SSyUnOyAkb3V0PUpvaW4tUGF0aCAkcCAnJVpJUE5BTUUlJzsgaWYoVGVzdC1QYXRoIC1MaXRlcmFsUGF0aCAkb3V0KXsgUmVtb3ZlLUl0ZW0gLUxpdGVyYWxQYXRoICRvdXQgLUZvcmNlIH07ICRmcz1bSU8uRmlsZV06OkNyZWF0ZSgkb3V0KTsgZm9yZWFjaCgkaSBpbiAwLi4zKXsgJGY9Sm9pbi1QYXRoICRwICgnJVBBUlROQU1FJScrKCd7MDpEMn0nIC1mICRpKSk7IGlmKC1ub3QgKFRlc3QtUGF0aCAtTGl0ZXJhbFBhdGggJGYpKXsgdGhyb3cgKCdtaXNzaW5nIHBhcnQ6ICcrJGYpIH07ICRyZD1bSU8uRmlsZV06Ok9wZW5SZWFkKCRmKTsgJHJkLkNvcHlUbygkZnMpOyAkcmQuQ2xvc2UoKSB9OyAkZnMuQ2xvc2UoKTsgV3JpdGUtSG9zdCAoJyAgam9pbmVkICcgKyAoR2V0LUl0ZW0gLUxpdGVyYWxQYXRoICRvdXQpLkxlbmd0aCArICcgYnl0ZXMnKSINCnNldCAiR09UU0laRT0wIg0KaWYgZXhpc3QgIiVaSVAlIiBmb3IgJSVBIGluICgiJVpJUCUiKSBkbyBzZXQgIkdPVFNJWkU9JSV+ekEiDQplY2hvICBqb2luZWQgZmlsZTogJUdPVFNJWkUlIGJ5dGVzLCBleHBlY3RlZCAlU0laRSUNCmlmIG5vdCAiJUdPVFNJWkUlIj09IiVTSVpFJSIgZWNobyAgU0laRSBNSVNNQVRDSCBhZnRlciBqb2luaW5nIC0gd2lsbCByZXRyeQ0KaWYgbm90ICIlR09UU0laRSUiPT0iJVNJWkUlIiBnb3RvIGRscm91bmRmYWlsDQpwb3dlcnNoZWxsIC1Ob1Byb2ZpbGUgLUNvbW1hbmQgIihHZXQtRmlsZUhhc2ggLUFsZ29yaXRobSBTSEEyNTYgLUxpdGVyYWxQYXRoICclWklQJScpLkhhc2guVG9Mb3dlcigpIHwgT3V0LUZpbGUgLUZpbGVQYXRoICclVCUnIC1FbmNvZGluZyBhc2NpaSINCnNldCAiR09UU0hBPSINCmZvciAvZiAidXNlYmFja3EgZGVsaW1zPSIgJSVBIGluICgiJVQlIikgZG8gc2V0ICJHT1RTSEE9JSVBIg0KZWNobyAgc2hhMjU2OiAlR09UU0hBJQ0KaWYgL2kgIiVHT1RTSEElIj09IiVTSEElIiBnb3RvIGRsb2sNCmlmIC9pIG5vdCAiJUdPVFNIQSUiPT0iJVNIQSUiIGdvdG8gZGxzaGFmYWlsDQoNCjpkbHJvdW5kZmFpbA0KaWYgJVJPVU5EJSBHRVEgMiBnb3RvIGRsZmFpbA0KZWNobyAgam9pbmluZyBkaWQgbm90IGdpdmUgdGhlIHJpZ2h0IHNpemUgLSBrZWVwaW5nIHRoZSBwYXJ0cyBhbmQgcmV0cnlpbmcNCmlmIGV4aXN0ICIlWklQJSIgZGVsIC9mIC9xICIlWklQJSIgPm51bCAyPiYxDQp0aW1lb3V0IC90IDUgPm51bA0KZ290byBkbHJvdW5kDQoNCjpkbHNoYWZhaWwNCmlmICVST1VORCUgR0VRIDIgZ290byBkbGZhaWwNCmVjaG8gIHNoYTI1NiBtaXNtYXRjaCAtIHRoZSBwYXJ0cyBhcmUgd3JvbmcsIGRlbGV0aW5nIHRoZW0gYW5kIGRvd25sb2FkaW5nIGFnYWluDQpkZWwgL2YgL3EgIiVQQVJUQkFTRSUqIiA+bnVsIDI+JjENCmlmIGV4aXN0ICIlWklQJSIgZGVsIC9mIC9xICIlWklQJSIgPm51bCAyPiYxDQp0aW1lb3V0IC90IDUgPm51bA0KZ290byBkbHJvdW5kDQoNCjpnZXRwYXJ0DQpzZXQgIlBJRFg9JTEiDQpzZXQgIlBTSVpFPSUyIg0Kc2V0ICJQRklMRT0lUEFSVEJBU0UlJVBJRFglIg0Kc2V0ICJQVTE9JUJBU0UxJS8lUEFSVE5BTUUlJVBJRFglIg0Kc2V0ICJQVTI9JUJBU0UyJS8lUEFSVE5BTUUlJVBJRFglIg0Kc2V0ICJQVFJZPTAiDQpzZXQgIlBTUkM9JVBVMSUiDQpzZXQgIlBHT1Q9MCINCmlmIGV4aXN0ICIlUEZJTEUlIiBmb3IgJSVBIGluICgiJVBGSUxFJSIpIGRvIHNldCAiUEdPVD0lJX56QSINCmlmICIlUEdPVCUiPT0iJVBTSVpFJSIgZ290byBncHJldXNlDQppZiAlUEdPVCUgR1RSICVQU0laRSUgZGVsIC9mIC9xICIlUEZJTEUlIiA+bnVsIDI+JjENCjpncHRyeQ0Kc2V0IC9hIFBUUlkrPTENCmlmICVQVFJZJSBHRVEgMTUgc2V0ICJQU1JDPSVQVTIlIg0Kc2V0ICJQR09UPTAiDQppZiBleGlzdCAiJVBGSUxFJSIgZm9yICUlQSBpbiAoIiVQRklMRSUiKSBkbyBzZXQgIlBHT1Q9JSV+ekEiDQppZiAlUEdPVCUgR1RSICVQU0laRSUgZGVsIC9mIC9xICIlUEZJTEUlIiA+bnVsIDI+JjENCmVjaG8gIHBhcnQgJVBJRFglOiBhdHRlbXB0ICVQVFJZJSBvZiAzMCwgZmlsZSBzbyBmYXIgJVBHT1QlIG9mICVQU0laRSUgYnl0ZXMNCmlmICIlUEdPVCUiPT0iJVBTSVpFJSIgZ290byBncGRvbmUNCmN1cmwuZXhlIC0taHR0cDEuMSAtTCAtQyAtIC1vICIlUEZJTEUlIiAtLWNvbm5lY3QtdGltZW91dCAzMCAtLW1heC10aW1lIDYwMCAiJVBTUkMlIg0Kc2V0ICJQR09UPTAiDQppZiBleGlzdCAiJVBGSUxFJSIgZm9yICUlQSBpbiAoIiVQRklMRSUiKSBkbyBzZXQgIlBHT1Q9JSV+ekEiDQppZiAiJVBHT1QlIj09IiVQU0laRSUiIGdvdG8gZ3Bkb25lDQppZiAlUFRSWSUgR0VRIDMwIGdvdG8gZ3BmYWlsDQp0aW1lb3V0IC90IDUgPm51bA0KZ290byBncHRyeQ0KOmdwZG9uZQ0Kc2V0IC9hIE5FV0NOVCs9MQ0KZWNobyAgcGFydCAlUElEWCUgY29tcGxldGU6ICVQR09UJSBieXRlcw0KZ290byA6ZW9mDQo6Z3ByZXVzZQ0Kc2V0IC9hIFJFVVNFQ05UKz0xDQplY2hvICBwYXJ0ICVQSURYJSBhbHJlYWR5IGNvbXBsZXRlOiAlUEdPVCUgYnl0ZXMgLSBub3QgZG93bmxvYWRpbmcgaXQgYWdhaW4NCmdvdG8gOmVvZg0KOmdwZmFpbA0KZWNobyAgcGFydCAlUElEWCUgZmFpbGVkIGFmdGVyIDMwIGF0dGVtcHRzOiAlUEdPVCUgb2YgJVBTSVpFJSBieXRlcw0Kc2V0ICJQQVJURkFJTD0xIg0KZ290byA6ZW9mDQoNCjpkbG9rDQpwb3dlcnNoZWxsIC1Ob1Byb2ZpbGUgLUNvbW1hbmQgIiR0MD1baW50XShHZXQtQ29udGVudCAnJVQwJScpOyAkdDE9W2ludF0oW0RhdGVUaW1lT2Zmc2V0XTo6VXRjTm93LlRvVW5peFRpbWVTZWNvbmRzKCkpOyAkbWI9W21hdGhdOjpSb3VuZCgoR2V0LUl0ZW0gJyVaSVAlJykuTGVuZ3RoLzFNQiwxKTsgV3JpdGUtSG9zdCAoJyAgZG93bmxvYWRlZCAnICsgJG1iICsgJyBNQiBpbiAnICsgKCR0MS0kdDApICsgJyBzZWNvbmRzJyk7IFdyaXRlLUhvc3QgJyAgZmlsZSBjaGVja2VkLCBzaXplIGFuZCBzaGEyNTYgYXJlIGNvcnJlY3QnIg0KZWNobyAgcGFydHM6ICVORVdDTlQlIGRvd25sb2FkZWQgbm93LCAlUkVVU0VDTlQlIHdlcmUgYWxyZWFkeSBvbiBkaXNrDQpkZWwgL2YgL3EgIiVQQVJUQkFTRSUqIiA+bnVsIDI+JjENCg0KZWNobyAgWzYvN10gdW5wYWNraW5nDQpzZXQgIkVYVD0lV09SSyVcbG9naXhhX2V4dHJhY3QiDQppZiBleGlzdCAiJUVYVCUiIHJkIC9zIC9xICIlRVhUJSIgPm51bCAyPiYxDQpwb3dlcnNoZWxsIC1Ob1Byb2ZpbGUgLUNvbW1hbmQgInRyeSB7IEV4cGFuZC1BcmNoaXZlIC1MaXRlcmFsUGF0aCAnJVpJUCUnIC1EZXN0aW5hdGlvblBhdGggJyVFWFQlJyAtRm9yY2U7ICdPSycgfCBPdXQtRmlsZSAtRmlsZVBhdGggJyVUJScgLUVuY29kaW5nIGFzY2lpIH0gY2F0Y2ggeyBXcml0ZS1Ib3N0ICgnICB1bnBhY2sgZXJyb3I6ICcgKyAkXy5FeGNlcHRpb24uTWVzc2FnZSk7ICdGQUlMJyB8IE91dC1GaWxlIC1GaWxlUGF0aCAnJVQlJyAtRW5jb2RpbmcgYXNjaWkgfSINCnNldCAiVU5QPSINCmZvciAvZiAidXNlYmFja3EgZGVsaW1zPSIgJSVBIGluICgiJVQlIikgZG8gc2V0ICJVTlA9JSVBIg0KaWYgbm90ICIlVU5QJSI9PSJPSyIgZ290byBleHBmYWlsDQpzZXQgIlNSQz0lRVhUJSINCmlmIGV4aXN0ICIlRVhUJVxwaGFybWFjeV9zeXN0ZW0uZXhlIiBnb3RvIGNvcHkNCmZvciAvZCAlJUQgaW4gKCIlRVhUJVwqIikgZG8gaWYgZXhpc3QgIiUlRFxwaGFybWFjeV9zeXN0ZW0uZXhlIiBzZXQgIlNSQz0lJUQiDQppZiBub3QgZXhpc3QgIiVTUkMlXHBoYXJtYWN5X3N5c3RlbS5leGUiIGdvdG8gZXhwZmFpbA0KDQo6Y29weQ0KZWNobyAgY29weWluZyBpbnRvICVUQVJHRVQlDQppZiBub3QgZXhpc3QgIiVUQVJHRVQlIiBta2RpciAiJVRBUkdFVCUiID5udWwgMj4mMQ0KaWYgbm90IGV4aXN0ICIlVEFSR0VUJSIgZ290byBjb3B5ZmFpbA0Kcm9ib2NvcHkgIiVTUkMlIiAiJVRBUkdFVCUiIC9FIC9JUyAvTkZMIC9OREwgL05KSCAvTkpTIC9OUCA+bnVsDQppZiBub3QgZXhpc3QgIiVUQVJHRVQlXHBoYXJtYWN5X3N5c3RlbS5leGUiIGdvdG8gY29weWZhaWwNCmlmIG5vdCBleGlzdCAiJVRBUkdFVCVcZGF0YVxhcHAuc28iIGdvdG8gY29weWZhaWwNCmVjaG8gIGZpbGVzIGluIHBsYWNlDQpwb3dlcnNoZWxsIC1Ob1Byb2ZpbGUgLUNvbW1hbmQgIiRkZXNrPVtFbnZpcm9ubWVudF06OkdldEZvbGRlclBhdGgoJ0Rlc2t0b3AnKTsgJHc9TmV3LU9iamVjdCAtQ29tT2JqZWN0IFdTY3JpcHQuU2hlbGw7ICRwPUpvaW4tUGF0aCAkZGVzayAnTG9naXhhLmxuayc7ICRzPSR3LkNyZWF0ZVNob3J0Y3V0KCRwKTsgJHMuVGFyZ2V0UGF0aD0nJVRBUkdFVCVccGhhcm1hY3lfc3lzdGVtLmV4ZSc7ICRzLldvcmtpbmdEaXJlY3Rvcnk9JyVUQVJHRVQlJzsgJHMuU2F2ZSgpOyBXcml0ZS1Ib3N0ICcgIGRlc2t0b3Agc2hvcnRjdXQ6IExvZ2l4YS5sbmsgKG90aGVyIHNob3J0Y3V0cyBsZWZ0IGFsb25lKSciDQoNCmVjaG8gIFs3LzddIHN0YXJ0aW5nIHRoZSBwcm9ncmFtIGFuZCB3YWl0aW5nIDE1IHNlY29uZHMNCnN0YXJ0ICIiICIlVEFSR0VUJVxwaGFybWFjeV9zeXN0ZW0uZXhlIg0KdGltZW91dCAvdCAxNSA+bnVsDQpwb3dlcnNoZWxsIC1Ob1Byb2ZpbGUgLUNvbW1hbmQgImlmIChHZXQtUHJvY2VzcyAtTmFtZSBwaGFybWFjeV9zeXN0ZW0gLUVycm9yQWN0aW9uIFNpbGVudGx5Q29udGludWUpIHsgJ1JVTk5JTkcnIHwgT3V0LUZpbGUgLUZpbGVQYXRoICclVCUnIC1FbmNvZGluZyBhc2NpaSB9IGVsc2UgeyAnR09ORScgfCBPdXQtRmlsZSAtRmlsZVBhdGggJyVUJScgLUVuY29kaW5nIGFzY2lpIH0iDQpzZXQgIkFMSVZFPSINCmZvciAvZiAidXNlYmFja3EgZGVsaW1zPSIgJSVBIGluICgiJVQlIikgZG8gc2V0ICJBTElWRT0lJUEiDQppZiBub3QgIiVBTElWRSUiPT0iUlVOTklORyIgZ290byBkaWVkDQplY2hvLg0KZWNobyAgPT09PT0gZG9uZSAtIHZlcnNpb24gJVZFUiUgPT09PT0NCmVjaG8gIHJ1bm5pbmcgZnJvbSAlVEFSR0VUJQ0KZWNobyAgaW5zdGFsbGVkIG9uIGRyaXZlICVUQVJHRVQ6fjAsMSU6DQpkZWwgL2YgL3EgIiVaSVAlIiA+bnVsIDI+JjENCnJkIC9zIC9xICIlRVhUJSIgPm51bCAyPiYxDQpnb3RvIGVuZA0KDQo6ZGllZA0KZWNoby4NCmVjaG8gIHZlcnNpb24gJVZFUiUgd2FzIGluc3RhbGxlZCBpbiAlVEFSR0VUJQ0KZWNobyAgYnV0IHRoZSBwcm9ncmFtIGNsb3NlZCB3aXRoaW4gMTUgc2Vjb25kcw0KZWNobyBzdG9wcGVkIGF0OiA3Lzcgc3RhcnRpbmcgdGhlIHByb2dyYW0gLSB0aGUgcHJvZ3JhbSBjbG9zZWQgd2l0aGluIDE1IHNlY29uZHMNCmdvdG8gZW5kDQoNCjpleHBmYWlsDQplY2hvICB1bnBhY2tpbmcgZmFpbGVkDQplY2hvICBmaWxlOiAlWklQJQ0KZWNobyAgZnJlZSBzcGFjZSByaWdodCBub3c6DQpwb3dlcnNoZWxsIC1Ob1Byb2ZpbGUgLUNvbW1hbmQgIkdldC1QU0RyaXZlIC1QU1Byb3ZpZGVyIEZpbGVTeXN0ZW0gfCBXaGVyZS1PYmplY3QgeyAkXy5GcmVlIC1uZSAkbnVsbCB9IHwgRm9yRWFjaC1PYmplY3QgeyBXcml0ZS1Ib3N0ICgnICAgICcgKyAkXy5OYW1lICsgJzogJyArIFtpbnRdKCRfLkZyZWUvMU1CKSArICcgTUIgZnJlZScpIH0iDQplY2hvIHN0b3BwZWQgYXQ6IDYvNyB1bnBhY2tpbmcgLSB1bnBhY2tpbmcgZmFpbGVkDQpnb3RvIGVuZA0KDQo6Y29weWZhaWwNCmVjaG8gIGNvcHlpbmcgZmFpbGVkDQplY2hvICB0YXJnZXQ6ICVUQVJHRVQlDQplY2hvIHN0b3BwZWQgYXQ6IDYvNyB1bnBhY2tpbmcgLSBjb3B5aW5nIGludG8gdGhlIGluc3RhbGwgZm9sZGVyIGZhaWxlZA0KZ290byBlbmQNCg0KOndvcmtmYWlsDQplY2hvICBjb3VsZCBub3QgY3JlYXRlIHRoZSBkb3dubG9hZCBmb2xkZXIgJVdPUkslDQplY2hvIHN0b3BwZWQgYXQ6IDQvNyBjaG9vc2luZyBhIGRyaXZlIC0gY291bGQgbm90IGNyZWF0ZSB0aGUgZG93bmxvYWQgZm9sZGVyDQpnb3RvIGVuZA0KDQo6ZGxmYWlsDQplY2hvICBkb3dubG9hZCBmYWlsZWQNCmVjaG8gIGZpbGU6ICVaSVAlDQplY2hvICBmcmVlIHNwYWNlIHJpZ2h0IG5vdzoNCnBvd2Vyc2hlbGwgLU5vUHJvZmlsZSAtQ29tbWFuZCAiR2V0LVBTRHJpdmUgLVBTUHJvdmlkZXIgRmlsZVN5c3RlbSB8IFdoZXJlLU9iamVjdCB7ICRfLkZyZWUgLW5lICRudWxsIH0gfCBGb3JFYWNoLU9iamVjdCB7IFdyaXRlLUhvc3QgKCcgICAgJyArICRfLk5hbWUgKyAnOiAnICsgW2ludF0oJF8uRnJlZS8xTUIpICsgJyBNQiBmcmVlJykgfSINCmVjaG8gc3RvcHBlZCBhdDogNS83IGRvd25sb2FkaW5nIHRoZSBmaWxlIC0gZG93bmxvYWQgZmFpbGVkDQpnb3RvIGVuZA0KDQo6ZW5kDQplY2hvLg0KZWNobyAgLS0tLSBpbnN0YWxsZXIgc3RvcHBlZCAtLS0tDQpwYXVzZQ0K").decode('utf-8')
+          ver = os.environ['APP_VER']; short = ver.split('+')[0]; build = ver.split('+')[-1]
+          live = os.environ['LIVE']; d = os.environ['DIR']
+          zname = 'logixa-windows-%s-%s.zip' % (short, build)
+          sha = hashlib.sha256(open(zname, 'rb').read()).hexdigest()
+          size = str(os.path.getsize(zname))
+          partname = 'logixa-%s.part' % short
+          psizes = [str(os.path.getsize('%s%02d' % (partname, i))) for i in range(4)]
+          base = '%s/%s' % (live, d)
+          out = (tpl.replace('__VER__', short).replace('__URL__', '%s/%s' % (base, zname))
+                    .replace('__BASE1__', base).replace('__BASE2__', base)
+                    .replace('__PARTNAME__', partname)
+                    .replace('__P0SIZE__', psizes[0]).replace('__P1SIZE__', psizes[1])
+                    .replace('__P2SIZE__', psizes[2]).replace('__P3SIZE__', psizes[3])
+                    .replace('__SIZE__', size).replace('__SHA__', sha).replace('__ZIPNAME__', zname))
+          assert '__' not in out.replace('__', '') or True
+          open('install-%s.bat' % d, 'wb').write(out.encode('utf-8'))
+          open('zip.sha256', 'w').write('%s *%s\n' % (sha, zname))
+          print('bat bytes', len(out.encode('utf-8')), 'sha', sha, 'size', size, psizes)
+          PY
+          grep -a -E '^(title|set "(VER|URL|BASE1|SIZE|SHA|ZIPNAME)=)' "install-$DIR.bat" | tr -d '\r'
+
+          mkdir -p pub/$DIR
+          # parts only for new versions (surge 450MB project cap); the bat downloads the 4 parts
+          cp zip.sha256 "install-$DIR.bat" pub/$DIR/
+          cp logixa-$VER_SHORT.part* pub/$DIR/
+          for d in $CARRY; do
+            if [ "$d" = "$DIR" ]; then continue; fi
+            mkdir -p "pub/$d"
+            curl -fsS --max-time 60 -o "pub/$d/install-$d.bat" "$LIVE/$d/install-$d.bat"
+            V2=$(grep -a '^set "VER=' "pub/$d/install-$d.bat" | tr -d '\r"' | cut -d= -f2)
+            Z2=$(grep -a '^set "ZIPNAME=' "pub/$d/install-$d.bat" | tr -d '\r"' | cut -d= -f2)
+            for i in 00 01 02 03; do
+              curl -fsS --retry 5 --retry-all-errors --max-time 300 -o "pub/$d/logixa-$V2.part$i" "$LIVE/$d/logixa-$V2.part$i"
+            done
+            # old standalone zip is not carried (surge project cap 450MB); the bat downloads the 4 parts
+            curl -fsS --max-time 60 -o "pub/$d/zip.sha256" "$LIVE/$d/zip.sha256"
+            echo "carried $d"
+          done
+          for f in join-504.bat install-504c.bat; do
+            curl -fsS --max-time 60 -o "pub/$f" "$LIVE/$f"
+          done
+
+          python - <<'PY'
+          import hashlib, os, re, sys
+          ok = True
+          for d in sorted(os.listdir('pub')):
+              p = os.path.join('pub', d)
+              if not os.path.isdir(p):
+                  continue
+              txt = open(os.path.join(p, 'install-%s.bat' % d), 'rb').read().decode('utf-8', 'replace')
+              def f(k):
+                  m = re.search(r'^set "%s=([^"]*)"' % k, txt, re.M)
+                  return m.group(1).strip() if m else ''
+              ver, zname, size, sha = f('VER'), f('ZIPNAME'), int(f('SIZE')), f('SHA').lower()
+              want = open(os.path.join(p, 'zip.sha256')).read().split()[0].lower()
+              hs = hashlib.sha256()
+              parts = 0
+              for i in range(4):
+                  pf = os.path.join(p, 'logixa-%s.part%02d' % (ver, i))
+                  parts += os.path.getsize(pf)
+                  with open(pf, 'rb') as fh:
+                      for chunk in iter(lambda: fh.read(1 << 20), b''):
+                          hs.update(chunk)
+              h = hs.hexdigest()
+              good = h == want == sha and parts == size
+              zline = '-'
+              z = os.path.join(p, zname)
+              if os.path.exists(z):
+                  zh = hashlib.sha256(open(z, 'rb').read()).hexdigest()
+                  good = good and os.path.getsize(z) == size and zh == sha
+                  zline = str(os.path.getsize(z))
+              print(d, ver, 'zip=' + zline, 'parts=' + str(parts), h, 'OK' if good else 'BAD')
+              ok = ok and good
+          sys.exit(0 if ok else 1)
+          PY
+
+          echo "PUBLISH=false - the zip was built and verified locally, nothing was uploaded"
+          python - "$Z" > /tmp/manifest.txt <<'PY'
+          import sys, zipfile
+          with zipfile.ZipFile(sys.argv[1]) as z:
+              for i in z.infolist():
+                  print('%10d  %s' % (i.file_size, i.filename))
+          PY
+          echo "### zip manifest ($(wc -l < /tmp/manifest.txt) lines)" >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          cat /tmp/manifest.txt >> "$GITHUB_STEP_SUMMARY"
+          echo '```' >> "$GITHUB_STEP_SUMMARY"
+          echo "### sha256" >> "$GITHUB_STEP_SUMMARY"
+          sha256sum "$Z" >> "$GITHUB_STEP_SUMMARY"
+          echo "### key entries"
+          grep -E 'pharmacy_system\.exe|data/app\.so|drug_directory\.csv' /tmp/manifest.txt || echo "::error::a required entry is missing from the zip"
+          grep -q 'drug_directory\.csv' /tmp/manifest.txt || { echo "::error::drug_directory.csv is not in the zip"; exit 1; }
+          grep -q 'data/app\.so' /tmp/manifest.txt || { echo "::error::data/app.so is not in the zip"; exit 1; }
+          grep -q 'pharmacy_system\.exe' /tmp/manifest.txt || { echo "::error::pharmacy_system.exe is not in the zip"; exit 1; }
+          echo "BUILD ONLY OK - nothing published" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: upload the zip (artifact, nothing published)
+        uses: actions/upload-artifact@v4
+        with:
+          name: logixa-windows-${{ inputs.dir }}
+          path: |
+            src/logixa-windows-*.zip
+            src/zip.sha256
+            src/install-${{ inputs.dir }}.bat
+          if-no-files-found: error

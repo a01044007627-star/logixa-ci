@@ -1,0 +1,152 @@
+name: web-test
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: 'commit sha to build for the TEST web link (must exist in a01044007627-star/logixa)'
+        required: true
+      repo:
+        description: 'private source repo (owner/name) the token can read'
+        required: true
+        default: 'a01044007627-star/logixa'
+
+permissions:
+  contents: read
+
+jobs:
+
+  web-test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: checkout the private source
+        env:
+          SRC_SRC: ${{ secrets.SRC_SRC }}
+          SHA: ${{ inputs.sha }}
+        run: |
+          set -uo pipefail
+          if [ -z "$SRC_SRC" ]; then echo "::error::SRC_SRC missing"; exit 1; fi
+          if [ -z "$SHA" ]; then echo "::error::sha input is empty"; exit 1; fi
+          git clone --no-checkout "https://x-access-token:$SRC_SRC@github.com/${{ inputs.repo }}.git" src || exit 1
+          cd src
+          if ! git cat-file -e "$SHA^{commit}" 2> /tmp/err.txt; then
+            echo "COMMIT NOT FOUND in a01044007627-star/logixa: $SHA"
+            cat /tmp/err.txt
+            echo "--- branches that exist:"
+            git branch -r | head -40
+            echo "::error::commit $SHA is not reachable in a01044007627-star/logixa"
+            exit 1
+          fi
+          FULL=$(git rev-parse "$SHA^{commit}")
+          git checkout "$FULL" || exit 1
+          echo "commit: $(git rev-parse HEAD)"
+          grep -E '^version:' pubspec.yaml | head -1
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.44.9'
+          channel: stable
+          cache: true
+
+      - name: write the live cloud config
+        working-directory: src
+        run: |
+          set -euo pipefail
+          cat > assets/config.json <<'CFG'
+          {
+            "supabaseUrl": "https://zfkyjjrxtxqsmqpirjmx.supabase.co",
+            "supabaseAnonKey": "sb_publishable_GV5-puQ4lbiWDznm3l2UUQ_qwEX8JXA",
+            "powerSyncUrl": "",
+            "backupSupabaseUrl": "",
+            "backupSupabaseAnonKey": ""
+          }
+          CFG
+          cat assets/config.json
+
+      - name: build web release
+        working-directory: src
+        run: |
+          set -euo pipefail
+          VER=$(grep -E '^version:' pubspec.yaml | head -1 | awk '{print $2}' | tr -d '"' | tr -d '\r')
+          echo "APP_VER=$VER" >> "$GITHUB_ENV"
+          echo "APP_VER_SHORT=${VER%%+*}" >> "$GITHUB_ENV"
+          echo "APP_VER=$VER"
+          flutter config --enable-web
+          flutter pub get
+          flutter build web --release --base-href / \
+            --dart-define=APP_VERSION="$VER" \
+            --dart-define=SUPABASE_URL=https://zfkyjjrxtxqsmqpirjmx.supabase.co \
+            --dart-define=SUPABASE_ANON_KEY=sb_publishable_GV5-puQ4lbiWDznm3l2UUQ_qwEX8JXA
+          grep -q 'zfkyjjrxtxqsmqpirjmx' build/web/main.dart.js || { echo "::error::supabase url not compiled into main.dart.js"; exit 1; }
+          grep -q 'sb_publishable_GV5' build/web/main.dart.js || { echo "::error::anon key not compiled into main.dart.js"; exit 1; }
+          echo "dart-defines baked into the bundle: ok"
+          test -s build/web/main.dart.js || { echo "::error::main.dart.js missing or empty"; exit 1; }
+          echo "main.dart.js bytes: $(wc -c < build/web/main.dart.js)"
+          test -f build/web/index.html || { echo "::error::no index.html"; exit 1; }
+
+      - name: normalise the manifest so the phone keeps one icon
+        working-directory: src
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          p = 'build/web/manifest.json'
+          m = json.load(open(p, encoding='utf-8'))
+          m['id'] = '/'
+          m['start_url'] = '/'
+          m['scope'] = '/'
+          json.dump(m, open(p, 'w', encoding='utf-8'), ensure_ascii=False, indent=2)
+          print('manifest id/start_url/scope =', m['id'], m['start_url'], m['scope'])
+          print('icons:', [i.get('src') for i in m.get('icons', [])])
+          assert m['icons'], 'manifest has no icons'
+          PY
+          python3 - <<'PY'
+          import json
+          c = json.load(open('build/web/assets/assets/config.json', encoding='utf-8-sig'))
+          assert c['supabaseUrl'] == 'https://zfkyjjrxtxqsmqpirjmx.supabase.co', c.get('supabaseUrl')
+          print('web config ok:', c['supabaseUrl'])
+          PY
+
+      - name: mark it clearly as a TEST copy
+        working-directory: src
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          p = 'build/web/index.html'
+          html = open(p, encoding='utf-8').read()
+          banner = ('<div id="test-copy-banner" style="position:fixed;top:0;left:0;right:0;'
+                    'z-index:2147483647;background:#b00020;color:#fff;'
+                    'font:600 15px/1.7 system-ui,-apple-system,sans-serif;text-align:center;'
+                    'padding:6px;direction:rtl">'
+                    'نسخة تجريبية للاختبار فقط — مش نسخة عوض. ممنوع تسجيل أي بيانات حقيقية.'
+                    '</div>')
+          if 'test-copy-banner' not in html:
+              html = html.replace('</body>', banner + '</body>', 1)
+          open(p, 'w', encoding='utf-8').write(html)
+          print('test banner injected:', 'test-copy-banner' in html)
+          PY
+
+      - name: publish to the TEST domain only (never the real link)
+        env:
+          SURGE_TOKEN: ${{ secrets.SURGE_TOKEN }}
+          TESTDOM: logixa-test-awad.surge.sh
+        working-directory: src
+        run: |
+          set -euo pipefail
+          if [ -z "$SURGE_TOKEN" ]; then echo "::error::SURGE_TOKEN missing"; exit 1; fi
+          echo "TEST ONLY - the real link logixa-awad.surge.sh is not touched"
+          npx --yes surge ./build/web "$TESTDOM" --token "$SURGE_TOKEN"
+          sleep 12
+          for try in 1 2 3 4 5 6; do
+            GOT=$(curl -s --max-time 60 "https://$TESTDOM/version.json" || true)
+            echo "version.json: $GOT"
+            echo "$GOT" | grep -q "version" && echo "$GOT" | grep -q "$APP_VER_SHORT" && break
+            sleep 10
+          done
+          echo "$GOT" | grep -q "$APP_VER_SHORT" || { echo "::error::the test site does not serve version $APP_VER_SHORT"; exit 1; }
+          curl -s --max-time 60 "https://$TESTDOM/" | grep -qi 'flutter_bootstrap' || { echo "::error::the test site does not serve the app"; exit 1; }
+          echo "TEST SITE OK: https://$TESTDOM (version $APP_VER)" >> "$GITHUB_STEP_SUMMARY"

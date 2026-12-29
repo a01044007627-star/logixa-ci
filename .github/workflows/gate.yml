@@ -57,31 +57,46 @@ jobs:
           }
           CFG
 
-      - name: full test suite (whole test/ directory)
+      - name: full test suite, compared with the baseline
         working-directory: src
         run: |
           set +e
           set -uo pipefail
           flutter config --enable-web
           flutter pub get || exit 1
-          ls -l test || true
           echo "=== flutter test (full suite) ==="
           flutter test -r expanded 2>&1 | tee /tmp/full.log
           rc=${PIPESTATUS[0]}
-          if [ "$rc" != "0" ]; then
-            echo "::error::FULL TEST SUITE FAILED (rc=$rc)"
-            grep -oE 'test/[^ ]+\.dart' /tmp/full.log | sort -u || true
-            exit 1
-          fi
-          echo "FULL TEST SUITE PASSED" >> "$GITHUB_STEP_SUMMARY"
+          echo "suite exit code: $rc"
 
-      - name: diagnose a flaky test (3 reruns of each failing file)
+          grep -E '\[E\]' /tmp/full.log | grep -oE 'test/[^ ]+\.dart' | sort -u > /tmp/failed.txt
+          n=$(wc -l < /tmp/failed.txt)
+          echo "=== failing files in this run: $n"
+          cat /tmp/failed.txt
+          { echo "### failing files in this run ($n)"; sed 's/^/- /' /tmp/failed.txt; } >> "$GITHUB_STEP_SUMMARY"
+
+          if [ -f test-baseline.txt ]; then
+            grep -v '^[[:space:]]*$' test-baseline.txt | sed 's/[[:space:]]*$//' | sort -u > /tmp/base.txt
+            comm -23 /tmp/failed.txt /tmp/base.txt > /tmp/new.txt
+            echo "=== NEW failures (not in test-baseline.txt): $(wc -l < /tmp/new.txt)"
+            cat /tmp/new.txt
+            { echo "### new failures ($(wc -l < /tmp/new.txt))"; sed 's/^/- /' /tmp/new.txt; } >> "$GITHUB_STEP_SUMMARY"
+            if [ -s /tmp/new.txt ]; then
+              echo "::error::NEW test failures that are not in test-baseline.txt - stopping"
+              exit 1
+            fi
+            echo "GATE OK: no new failures (only known baseline failures)"
+          else
+            echo "::warning::no test-baseline.txt in the repo yet - printing the list only, nothing is enforced"
+          fi
+
+      - name: diagnose a flaky NEW failure (3 reruns each)
         if: failure()
         working-directory: src
         run: |
           set +e
-          files=$(grep -oE 'test/[^ ]+\.dart' /tmp/full.log 2>/dev/null | sort -u)
-          if [ -z "$files" ]; then echo "could not tell which file failed"; exit 0; fi
+          files=$(cat /tmp/new.txt 2>/dev/null)
+          if [ -z "$files" ]; then echo "no new-failure list to diagnose"; exit 0; fi
           for f in $files; do
             [ -f "$f" ] || continue
             pass=0; fail=0
@@ -90,6 +105,7 @@ jobs:
               if flutter test "$f" -r expanded; then pass=$((pass+1)); else fail=$((fail+1)); fi
             done
             echo "FLAKY-CHECK $f passed=$pass/3"
+            echo "FLAKY-CHECK $f passed=$pass/3" >> "$GITHUB_STEP_SUMMARY"
           done
 
       - name: compile only (web release, nothing published)

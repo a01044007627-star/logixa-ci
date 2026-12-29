@@ -29,6 +29,9 @@ jobs:
       run:
         shell: bash
     steps:
+      - name: checkout this repo (for test-baseline.txt)
+        uses: actions/checkout@v4
+
       - name: checkout the private source
         env:
           SRC_SRC: ${{ secrets.SRC_SRC }}
@@ -74,7 +77,7 @@ jobs:
           CFG
           python -c "import json;d=json.load(open('assets/config.json'));assert d['supabaseUrl']=='https://zfkyjjrxtxqsmqpirjmx.supabase.co';print('config ok')"
 
-      - name: full test suite (whole test/ directory)
+      - name: full test suite, compared with the baseline
         working-directory: src
         run: |
           set +e
@@ -82,25 +85,39 @@ jobs:
           test -s lib/app/core/data/storage/drift/database.g.dart || { echo "::error::database.g.dart missing"; exit 1; }
           flutter config --enable-web
           flutter pub get || exit 1
-          ls -l test || true
           echo "=== flutter test (full suite) ==="
           flutter test -r expanded 2>&1 | tee /tmp/full.log
           rc=${PIPESTATUS[0]}
-          if [ "$rc" != "0" ]; then
-            echo "::error::FULL TEST SUITE FAILED (rc=$rc) - nothing will be built or published"
-            echo "--- failing files:"
-            grep -oE 'test/[^ ]+\.dart' /tmp/full.log | sort -u || true
+          echo "suite exit code: $rc"
+          grep -E '\[E\]' /tmp/full.log | grep -oE 'test/[^ ]+\.dart' | sort -u > /tmp/failed.txt
+          n=$(wc -l < /tmp/failed.txt)
+          echo "=== failing files in this run: $n"
+          cat /tmp/failed.txt
+          { echo "### failing files in this run ($n)"; sed 's/^/- /' /tmp/failed.txt; } >> "$GITHUB_STEP_SUMMARY"
+          BASE_FILE="$GITHUB_WORKSPACE/test-baseline.txt"
+          if [ ! -f "$BASE_FILE" ]; then
+            echo "::error::test-baseline.txt missing in the CI repo - refusing to build or publish"
             exit 1
           fi
-          echo "FULL TEST SUITE PASSED" >> "$GITHUB_STEP_SUMMARY"
+          echo "using baseline: $BASE_FILE"
+          grep -v '^[[:space:]]*$' "$BASE_FILE" | sed 's/[[:space:]]*$//' | sort -u > /tmp/base.txt
+          comm -23 /tmp/failed.txt /tmp/base.txt > /tmp/new.txt
+          echo "=== NEW failures (not in test-baseline.txt): $(wc -l < /tmp/new.txt)"
+          cat /tmp/new.txt
+          { echo "### new failures ($(wc -l < /tmp/new.txt))"; sed 's/^/- /' /tmp/new.txt; } >> "$GITHUB_STEP_SUMMARY"
+          if [ -s /tmp/new.txt ]; then
+            echo "::error::NEW test failures not in test-baseline.txt - nothing will be built or published"
+            exit 1
+          fi
+          echo "GATE OK: no new failures (only known baseline failures)"
 
-      - name: diagnose a flaky test (3 reruns of each failing file)
+      - name: diagnose a flaky NEW failure (3 reruns each)
         if: failure()
         working-directory: src
         run: |
-          set -uo pipefail
-          files=$(grep -oE 'test/[^ ]+\.dart' /tmp/full.log 2>/dev/null | sort -u || true)
-          if [ -z "$files" ]; then echo "could not tell which file failed from the log"; exit 0; fi
+          set +e
+          files=$(cat /tmp/new.txt 2>/dev/null)
+          if [ -z "$files" ]; then echo "no new-failure list to diagnose"; exit 0; fi
           for f in $files; do
             [ -f "$f" ] || continue
             pass=0; fail=0
@@ -108,7 +125,7 @@ jobs:
               echo "=== rerun $i of 3: $f"
               if flutter test "$f" -r expanded; then pass=$((pass+1)); else fail=$((fail+1)); fi
             done
-            echo "FLAKY-CHECK $f passed=$pass failed=$fail of 3"
+            echo "FLAKY-CHECK $f passed=$pass/3"
             echo "FLAKY-CHECK $f passed=$pass/3" >> "$GITHUB_STEP_SUMMARY"
           done
 

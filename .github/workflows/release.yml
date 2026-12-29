@@ -336,7 +336,7 @@ jobs:
           cat zip.sha256 >> "$GITHUB_STEP_SUMMARY"
 
   web:
-    needs: gate
+    needs: [gate, windows]
     runs-on: ubuntu-latest
     timeout-minutes: 60
     defaults:

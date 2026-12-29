@@ -133,7 +133,7 @@ jobs:
       - name: publish to the TEST domain only (never the real link)
         env:
           SURGE_TOKEN: ${{ secrets.SURGE_TOKEN }}
-          TESTDOM: logixa-test-awad.surge.sh
+          TESTDOM: logixa-trial-awad.surge.sh
         working-directory: src
         run: |
           set -euo pipefail

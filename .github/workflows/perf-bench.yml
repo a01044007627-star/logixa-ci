@@ -62,6 +62,18 @@ jobs:
           free -m
           flutter --version
 
+      - name: dart analyze (lib + test)
+        working-directory: src
+        run: |
+          set -uo pipefail
+          flutter analyze lib test > /tmp/analyze.log 2>&1 || true
+          cat /tmp/analyze.log
+          { echo "## dart analyze"; echo '```'; tail -300 /tmp/analyze.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          if grep -qE 'error [•·]' /tmp/analyze.log; then
+            echo "::error::dart analyze found errors - the test was not run"
+            exit 1
+          fi
+
       - name: run the bench
         working-directory: src
         run: |

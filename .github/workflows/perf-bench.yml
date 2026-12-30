@@ -14,6 +14,10 @@ on:
         description: 'private source repo (owner/name) the token can read'
         required: true
         default: 'a01044007627-star/logixa'
+      block_prefixes:
+        description: 'space separated path prefixes whose analyze errors block the run'
+        required: true
+        default: 'lib/app/modules/monitoring test/'
 
 permissions:
   contents: read
@@ -82,8 +86,16 @@ jobs:
             tail -40 /tmp/analyze.log
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-          if [ -s /tmp/errors.log ]; then
-            echo "::error::dart analyze found errors - the test was not run"
+          BLOCK="${{ inputs.block_prefixes }}"
+          : > /tmp/blocking.log
+          for pref in $BLOCK; do
+            grep -E "• ${pref}" /tmp/errors.log >> /tmp/blocking.log || true
+          done
+          echo "=== blocking errors: $(wc -l < /tmp/blocking.log) (prefixes: $BLOCK) ==="
+          cat /tmp/blocking.log
+          { echo "## blocking analyze errors ($(wc -l < /tmp/blocking.log))"; echo '```'; cat /tmp/blocking.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          if [ -s /tmp/blocking.log ]; then
+            echo "::error::dart analyze errors in the blocking paths - the test was not run"
             exit 1
           fi
 

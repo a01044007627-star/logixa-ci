@@ -48,7 +48,7 @@ jobs:
           git checkout "$FULL" || exit 1
           echo "commit: $(git rev-parse HEAD)"
           grep -E '^version:' pubspec.yaml | head -1
-          test -f "${{ inputs.file }}" || { echo "::error::test file missing: ${{ inputs.file }}"; exit 1; }
+          for f in ${{ inputs.file }}; do test -f "$f" || { echo "::error::test file missing: $f"; exit 1; }; done
 
       - uses: subosito/flutter-action@v2
         with:
@@ -103,7 +103,7 @@ jobs:
         working-directory: src
         run: |
           set -o pipefail
-          flutter test "${{ inputs.file }}" --reporter expanded 2>&1 | tee /tmp/bench.log
+          flutter test ${{ inputs.file }} --reporter expanded 2>&1 | tee /tmp/bench.log
           {
             echo "## bench output"
             echo '```'

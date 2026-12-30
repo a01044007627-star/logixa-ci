@@ -30,6 +30,9 @@ jobs:
       run:
         shell: bash
     steps:
+      - name: checkout logixa-ci (workflow repo, holds analyze-baseline.txt)
+        uses: actions/checkout@v4
+
       - name: checkout the private source
         env:
           SRC_SRC: ${{ secrets.SRC_SRC }}

@@ -14,10 +14,10 @@ on:
         description: 'private source repo (owner/name) the token can read'
         required: true
         default: 'a01044007627-star/logixa'
-      block_prefixes:
-        description: 'space separated path prefixes whose analyze errors block the run'
+      baseline_mode:
+        description: 'on = block only on analyze errors absent from analyze-baseline.txt; off = print only (baseline capture)'
         required: true
-        default: 'lib/app/modules/monitoring test/'
+        default: 'on'
 
 permissions:
   contents: read
@@ -71,31 +71,59 @@ jobs:
         run: |
           set -uo pipefail
           flutter analyze lib test > /tmp/analyze.log 2>&1 || true
-          grep -E '^ *error [•·]' /tmp/analyze.log > /tmp/errors.log || true
-          echo "=== analyze errors: $(wc -l < /tmp/errors.log) ==="
+          grep -E '^ *error [•·]' /tmp/analyze.log | sed -E 's/^ +//' > /tmp/errors.log || true
+          N=$(wc -l < /tmp/errors.log)
+          echo "=== analyze errors: $N ==="
           cat /tmp/errors.log
-          echo "=== analyze summary ==="
-          tail -40 /tmp/analyze.log
+          # key = file + diagnostic code (line/col left out on purpose: they shift with every edit)
+          awk -F' • ' 'NF>=4 {p=$3; sub(/:[0-9]+:[0-9]+$/,"",p); print p" "$4}' /tmp/errors.log | sort -u > /tmp/keys.log
+          echo "=== analyze keys: $(wc -l < /tmp/keys.log) ==="
+          cat /tmp/keys.log
           {
-            echo "## analyze errors ($(wc -l < /tmp/errors.log))"
+            echo "## analyze errors ($N)"
             echo '```'
             cat /tmp/errors.log
             echo '```'
-            echo "## analyze summary"
+            echo "## analyze keys (file + code)"
             echo '```'
-            tail -40 /tmp/analyze.log
+            cat /tmp/keys.log
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
-          BLOCK="${{ inputs.block_prefixes }}"
-          : > /tmp/blocking.log
-          for pref in $BLOCK; do
-            grep -E "• ${pref}" /tmp/errors.log >> /tmp/blocking.log || true
-          done
-          echo "=== blocking errors: $(wc -l < /tmp/blocking.log) (prefixes: $BLOCK) ==="
-          cat /tmp/blocking.log
-          { echo "## blocking analyze errors ($(wc -l < /tmp/blocking.log))"; echo '```'; cat /tmp/blocking.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-          if [ -s /tmp/blocking.log ]; then
-            echo "::error::dart analyze errors in the blocking paths - the test was not run"
+          MODE="${{ inputs.baseline_mode }}"
+          if [ "$MODE" = "off" ]; then
+            echo "baseline_mode=off: nothing is blocked; the keys above are the baseline"
+            exit 0
+          fi
+          BASE=analyze-baseline.txt
+          if [ ! -f "$BASE" ]; then
+            echo "::error::$BASE is missing in logixa-ci"
+            exit 1
+          fi
+          sed -E 's/^ +//; s/ +$//' "$BASE" | grep -v '^#' | grep -v '^$' | sort -u > /tmp/base.log
+          echo "=== baseline entries: $(wc -l < /tmp/base.log) ==="
+          comm -23 /tmp/keys.log /tmp/base.log > /tmp/new.log || true
+          comm -13 /tmp/keys.log /tmp/base.log > /tmp/fixed.log || true
+          echo "=== NEW errors (not in baseline): $(wc -l < /tmp/new.log) ==="
+          while IFS= read -r k; do
+            [ -z "$k" ] && continue
+            p="${k% *}"
+            echo "--- NEW: $k"
+            grep -F " • $p:" /tmp/errors.log | head -5
+          done < /tmp/new.log
+          echo "=== baseline errors gone (fixed): $(wc -l < /tmp/fixed.log) ==="
+          cat /tmp/fixed.log
+          {
+            echo "## new analyze errors not in baseline ($(wc -l < /tmp/new.log))"
+            echo '```'
+            cat /tmp/new.log
+            echo '```'
+            echo "## baseline errors that are gone ($(wc -l < /tmp/fixed.log))"
+            echo '```'
+            cat /tmp/fixed.log
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if [ -s /tmp/new.log ]; then
+            echo "::error::dart analyze reported errors that are NOT in analyze-baseline.txt - the test was not run"
             exit 1
           fi
 

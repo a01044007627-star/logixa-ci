@@ -1,0 +1,14 @@
+# dart analyze baseline for a01044007627-star/logixa
+# captured from 25a845dc (published 3.5.548+4110) on 2026-12-30, perf-bench run 52646883641
+# format: <path> <diagnostic code>  - line:col is left out on purpose, it shifts with every edit
+# any error whose path+code is NOT listed here blocks the perf-bench run
+lib/app/core/data/services/backup/backup_service.dart argument_type_not_assignable
+lib/app/core/data/storage/drift/drift_executor_native.dart argument_type_not_assignable
+lib/app/core/engine/logic/helpers/platform_image_loader_native.dart argument_type_not_assignable
+lib/app/core/sync/powersync/powersync_engine.dart undefined_identifier
+lib/app/modules/sales/pos/bloc/cart/handlers/cart_item_ops.dart non_part_of_directive_in_part
+lib/app/modules/sales/pos/parts/dialogs/load_quotation_dialog.dart argument_type_not_assignable
+lib/app/modules/sales/reports/sawty/sawty_detailed_sales_view.dart invalid_constant
+lib/app/modules/sales/reports/sawty/sawty_detailed_sales_view.dart undefined_method
+test/monitoring_dashboard_golden_test.dart missing_required_argument
+test/simple_item_form_view_test.dart invalid_override

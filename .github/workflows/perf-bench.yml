@@ -94,7 +94,7 @@ jobs:
             echo "baseline_mode=off: nothing is blocked; the keys above are the baseline"
             exit 0
           fi
-          BASE=analyze-baseline.txt
+          BASE="$GITHUB_WORKSPACE/analyze-baseline.txt"
           if [ ! -f "$BASE" ]; then
             echo "::error::$BASE is missing in logixa-ci"
             exit 1

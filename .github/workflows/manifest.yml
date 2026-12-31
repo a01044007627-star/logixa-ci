@@ -1,8 +1,14 @@
 name: manifest
 
-# ينشر version.json على الدومين الرفيع (logixa-alt-awad) اللي البرنامج بيقرأ منه
-# زرار التحديث. بياخد نفس بيانات الحزمة المنشورة، بينزّل الزيب من سيرفر التثبيت،
-# بيتأكد من البصمة والحجم، وبعدين بينشر. مفيش نشر لو البصمة مش مطابقة.
+# ينشر زيب النسخة (ومانيفست version.json لو طُلب) على الدومين الرفيع
+# logixa-alt-awad.surge.sh — الدومين اللي البرنامج بيقرأ منه زرار التحديث.
+#
+# بيجمّع الزيب من الأجزاء المنشورة على logixa-join-504 (نفس الأجزاء اللي
+# install-<dir>.bat بينزّلها)، بيتحقق من sha256 والحجم قبل أي نشر، وبعدين
+# ينشر بـSURGE_TOKEN. مفيش نشر لو البصمة مش مطابقة.
+#
+# publish_manifest=no  ⇒ ينشر الزيب بس من غير version.json (الزرار ما يظهرش).
+# publish_manifest=yes ⇒ ينشر الزيب + version.json.
 
 on:
   workflow_dispatch:
@@ -10,27 +16,23 @@ on:
       version:
         description: 'version the app compares, e.g. 3.5.596'
         required: true
-      zip_url:
-        description: 'full URL of the published zip on logixa-join-504'
+      dir:
+        description: 'join-504 version dir, e.g. 596'
         required: true
       sha256:
-        description: 'sha256 of that zip (64 hex)'
+        description: 'sha256 of the assembled zip (64 hex)'
         required: true
       size:
-        description: 'size in bytes of that zip'
+        description: 'size in bytes of the assembled zip'
         required: true
-      drive_download:
-        description: 'Google Drive direct download URL (optional)'
+      parts:
+        description: 'number of parts (part00..partNN-1), usually 4'
         required: false
-        default: ''
-      drive_sha256:
-        description: 'sha256 of the drive zip (optional)'
+        default: '4'
+      publish_manifest:
+        description: 'yes = publish version.json too, no = zip only'
         required: false
-        default: ''
-      drive_size:
-        description: 'size in bytes of the drive zip (optional)'
-        required: false
-        default: ''
+        default: 'no'
 
 jobs:
   manifest:
@@ -38,15 +40,15 @@ jobs:
     env:
       SURGE_TOKEN: ${{ secrets.SURGE_TOKEN }}
       DOMAIN: logixa-alt-awad.surge.sh
+      SRC: https://logixa-join-504.surge.sh
       V: ${{ inputs.version }}
-      ZIP_URL: ${{ inputs.zip_url }}
+      DIR: ${{ inputs.dir }}
       SHA: ${{ inputs.sha256 }}
       SIZE: ${{ inputs.size }}
-      DRIVE_DL: ${{ inputs.drive_download }}
-      DRIVE_SHA: ${{ inputs.drive_sha256 }}
-      DRIVE_SIZE: ${{ inputs.drive_size }}
+      NPARTS: ${{ inputs.parts }}
+      PUBLISH_MANIFEST: ${{ inputs.publish_manifest }}
     steps:
-      - name: publish manifest
+      - name: publish zip and manifest
         run: |
           set -euo pipefail
           if [ -z "$SURGE_TOKEN" ]; then echo "::error::SURGE_TOKEN missing"; exit 1; fi
@@ -54,54 +56,58 @@ jobs:
           if [ -z "$SIZE" ] || [ "$SIZE" -lt 1000000 ]; then echo "::error::size looks wrong: $SIZE"; exit 1; fi
 
           ZIP="pharmacy_system-windows-$V.zip"
-          mkdir -p pub
+          mkdir -p pub parts
           curl -fsSL "https://$DOMAIN/index.html" -o pub/index.html || echo '<h1>Logixa</h1>' > pub/index.html
-          curl -fsSL "$ZIP_URL" -o "pub/$ZIP"
+
+          i=0
+          while [ "$i" -lt "$NPARTS" ]; do
+            N=$(printf '%02d' "$i")
+            curl -fsSL "$SRC/$DIR/logixa-$V.part$N" -o "parts/p$N"
+            i=$((i+1))
+          done
+          cat parts/p* > "pub/$ZIP"
           GOT_SHA=$(sha256sum "pub/$ZIP" | cut -d' ' -f1)
           GOT_SIZE=$(stat -c%s "pub/$ZIP")
-          echo "downloaded: $GOT_SIZE bytes, sha $GOT_SHA"
+          echo "assembled: $GOT_SIZE bytes, sha $GOT_SHA"
           if [ "$GOT_SHA" != "$SHA" ]; then echo "::error::sha256 mismatch: $GOT_SHA != $SHA"; exit 1; fi
           if [ "$GOT_SIZE" != "$SIZE" ]; then echo "::error::size mismatch: $GOT_SIZE != $SIZE"; exit 1; fi
 
-          export ZIP SHA SIZE DRIVE_DL DRIVE_SHA DRIVE_SIZE
-          python3 - <<'PY'
+          if [ "$PUBLISH_MANIFEST" = "yes" ]; then
+            export SHA SIZE
+            python3 - <<'PY'
           import json, os, datetime
           V = os.environ["V"]; DOM = os.environ["DOMAIN"]
           zip_name = f"pharmacy_system-windows-{V}.zip"
+          n = int(os.environ["NPARTS"])
+          parts = [f"https://logixa-join-504.surge.sh/{os.environ['DIR']}/logixa-{V}.part{i:02d}" for i in range(n)]
           data = {
               "version": V,
               "zip": f"https://{DOM}/{zip_name}",
               "sha256": os.environ["SHA"],
               "size": int(os.environ["SIZE"]),
-              "mirrors": [
-                  f"https://{DOM}/{zip_name}",
-                  os.environ["ZIP_URL"],
-              ],
+              "mirrors": [f"https://{DOM}/{zip_name}"],
+              "parts": parts,
               "published": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
               "note": f"Logixa {V} - in-app update manifest.",
           }
-          dl = os.environ.get("DRIVE_DL", "").strip()
-          dsha = os.environ.get("DRIVE_SHA", "").strip().lower()
-          dsize = os.environ.get("DRIVE_SIZE", "").strip()
-          if dl.startswith("http") and len(dsha) == 64 and dsize.isdigit() and int(dsize) > 0:
-              data["driveDownload"] = dl
-              data["driveSha256"] = dsha
-              data["driveSize"] = int(dsize)
           with open("pub/version.json", "w", encoding="utf-8") as f:
               json.dump(data, f, ensure_ascii=False, indent=2)
           print(json.dumps(data, ensure_ascii=False, indent=2))
           PY
+          fi
 
           npx --yes surge ./pub "$DOMAIN" --token "$SURGE_TOKEN"
 
           echo "--- live check ---"
-          curl -fsSL "https://$DOMAIN/version.json?ts=$(date +%s)" -o live.json
-          python3 - <<'PY'
+          curl -fsSL -o /dev/null -w "zip live: %{http_code} %{size_download}\n" "https://$DOMAIN/$ZIP"
+          if [ "$PUBLISH_MANIFEST" = "yes" ]; then
+            curl -fsSL "https://$DOMAIN/version.json?ts=$(date +%s)" -o live.json
+            python3 - <<'PY'
           import json, os
           live = json.load(open("live.json"))
           assert live.get("version") == os.environ["V"], f"live version {live.get('version')} != {os.environ['V']}"
           assert live.get("sha256") == os.environ["SHA"], "live sha mismatch"
           assert int(live.get("size")) == int(os.environ["SIZE"]), "live size mismatch"
-          print("live manifest OK:", live["version"], live["sha256"][:12], live["size"])
+          print("live manifest OK:", live["version"], live["sha256"][:12], live["size"], "parts", len(live.get("parts", [])))
           PY
-          curl -fsSL -o /dev/null -w "zip live: %{http_code} %{size_download}\n" "https://$DOMAIN/$ZIP"
+          fi

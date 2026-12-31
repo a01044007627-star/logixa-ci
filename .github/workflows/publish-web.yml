@@ -1,0 +1,135 @@
+name: publish-web
+
+on:
+  workflow_dispatch:
+    inputs:
+      sha:
+        description: 'commit sha to build the web from (must exist in a01044007627-star/logixa)'
+        required: true
+      repo:
+        description: 'private source repo (owner/name)'
+        required: true
+        default: 'a01044007627-star/logixa'
+
+permissions:
+  contents: read
+
+jobs:
+  web:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: checkout the private source
+        env:
+          SRC_SRC: ${{ secrets.SRC_SRC }}
+          SHA: ${{ inputs.sha }}
+          REPO: ${{ inputs.repo }}
+        run: |
+          set -uo pipefail
+          if [ -z "$SRC_SRC" ]; then echo "::error::SRC_SRC missing"; exit 1; fi
+          if [ -z "$SHA" ]; then echo "::error::sha input is empty"; exit 1; fi
+          git clone --no-checkout "https://x-access-token:$SRC_SRC@github.com/$REPO.git" src || exit 1
+          cd src
+          if ! git cat-file -e "$SHA^{commit}" 2> /tmp/err.txt; then
+            echo "COMMIT NOT FOUND: $SHA"
+            cat /tmp/err.txt
+            echo "::error::commit $SHA is not reachable"
+            exit 1
+          fi
+          FULL=$(git rev-parse "$SHA^{commit}")
+          git checkout "$FULL" || exit 1
+          echo "commit: $(git rev-parse HEAD)"
+          grep -E '^version:' pubspec.yaml | head -1
+
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.44.9'
+          channel: stable
+          cache: true
+
+      - name: write the live cloud config
+        working-directory: src
+        run: |
+          set -euo pipefail
+          cat > assets/config.json <<'CFG'
+          {
+            "supabaseUrl": "https://zfkyjjrxtxqsmqpirjmx.supabase.co",
+            "supabaseAnonKey": "sb_publishable_GV5-puQ4lbiWDznm3l2UUQ_qwEX8JXA",
+            "powerSyncUrl": "",
+            "backupSupabaseUrl": "",
+            "backupSupabaseAnonKey": ""
+          }
+          CFG
+          cat assets/config.json
+
+      - name: build web release
+        working-directory: src
+        run: |
+          set -euo pipefail
+          VER=$(grep -E '^version:' pubspec.yaml | head -1 | awk '{print $2}' | tr -d '"' | tr -d '\r')
+          echo "APP_VER=$VER" >> "$GITHUB_ENV"
+          echo "APP_VER_SHORT=${VER%%+*}" >> "$GITHUB_ENV"
+          echo "APP_VER=$VER"
+          flutter config --enable-web
+          flutter pub get
+          flutter build web --release --base-href / \
+            --dart-define=APP_VERSION="$VER" \
+            --dart-define=SUPABASE_URL=https://zfkyjjrxtxqsmqpirjmx.supabase.co \
+            --dart-define=SUPABASE_ANON_KEY=sb_publishable_GV5-puQ4lbiWDznm3l2UUQ_qwEX8JXA
+          grep -q 'zfkyjjrxtxqsmqpirjmx' build/web/main.dart.js || { echo "::error::supabase url not compiled into main.dart.js"; exit 1; }
+          grep -q 'sb_publishable_GV5' build/web/main.dart.js || { echo "::error::anon key not compiled into main.dart.js"; exit 1; }
+          test -s build/web/main.dart.js || { echo "::error::main.dart.js missing or empty"; exit 1; }
+          echo "main.dart.js bytes: $(wc -c < build/web/main.dart.js)"
+          test -f build/web/index.html || { echo "::error::no index.html"; exit 1; }
+          cat build/web/version.json
+
+      - name: normalise the manifest so the phone keeps one icon
+        working-directory: src
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          p = 'build/web/manifest.json'
+          m = json.load(open(p, encoding='utf-8'))
+          m['id'] = '/'
+          m['start_url'] = '/'
+          m['scope'] = '/'
+          json.dump(m, open(p, 'w', encoding='utf-8'), ensure_ascii=False, indent=2)
+          print('manifest id/start_url/scope =', m['id'], m['start_url'], m['scope'])
+          print('icons:', [i.get('src') for i in m.get('icons', [])])
+          assert m['icons'], 'manifest has no icons'
+          PY
+
+      - name: publish to the fixed domain
+        env:
+          SURGE_TOKEN: ${{ secrets.SURGE_TOKEN }}
+          FIXED: logixa-awad.surge.sh
+        working-directory: src
+        run: |
+          set -euo pipefail
+          if [ -z "$SURGE_TOKEN" ]; then echo "::error::SURGE_TOKEN missing"; exit 1; fi
+          echo "publishing from commit: $(git rev-parse HEAD)"
+          npx --yes surge ./build/web "$FIXED" --token "$SURGE_TOKEN"
+          sleep 15
+          bad=0
+          for f in index.html main.dart.js flutter_bootstrap.js manifest.json assets/assets/config.json version.json; do
+            want=$(wc -c < "build/web/$f")
+            code=000
+            size=0
+            for try in 1 2 3 4 5 6 7 8; do
+              got=$(curl -s -o /dev/null -w '%{http_code} %{size_download}' --max-time 120 "https://$FIXED/$f")
+              code=${got%% *}
+              size=${got##* }
+              if [ "$code" = "200" ] && [ "$size" = "$want" ]; then break; fi
+              sleep 10
+            done
+            if [ "$code" != "200" ] || [ "$size" != "$want" ]; then echo "MISMATCH $f $code $size vs $want"; bad=1; else echo "ok $f $size"; fi
+          done
+          echo "served version.json:"
+          curl -s --max-time 60 "https://$FIXED/version.json"
+          echo
+          [ "$bad" = "0" ] || { echo "::error::published web site does not match"; exit 1; }
+          { echo "fixed: https://$FIXED"; echo "app: $APP_VER"; } >> "$GITHUB_STEP_SUMMARY"

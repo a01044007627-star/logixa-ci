@@ -33,13 +33,17 @@ on:
         description: 'yes = publish version.json too, no = zip only'
         required: false
         default: 'no'
+      domain:
+        description: 'surge domain to publish to (must be owned by this account)'
+        required: false
+        default: 'logixa-manifest.surge.sh'
 
 jobs:
   manifest:
     runs-on: ubuntu-latest
     env:
       SURGE_TOKEN: ${{ secrets.SURGE_TOKEN }}
-      DOMAIN: logixa-alt-awad.surge.sh
+      DOMAIN: ${{ inputs.domain }}
       SRC: https://logixa-join-504.surge.sh
       V: ${{ inputs.version }}
       DIR: ${{ inputs.dir }}

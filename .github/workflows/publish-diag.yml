@@ -6,25 +6,21 @@ on:
       dirs:
         description: 'version dirs to carry (space separated)'
         required: true
-        default: '603 602 601'
-      src:
-        description: 'path of the file inside the source repo'
+        default: '607 606 603 602 601'
+      pairs:
+        description: 'files to publish under /diag/ as src-path:file-name, space separated'
         required: true
-        default: 'tools/logixa-diag.bat'
-      dest:
-        description: 'file name to publish under /diag/'
-        required: true
-        default: 'logixa-diag.bat'
+        default: 'tools/logixa-diag.bat:logixa-diag.bat tools/logixa-show.bat:logixa-show.bat tools/logixa-fix-update-loop.bat:logixa-fix-update-loop.bat'
       keep:
-        description: 'existing /diag/ files to carry from the live site'
-        required: true
-        default: 'logixa-diag.bat'
+        description: 'extra /diag/ files to carry from the live site (space separated, optional)'
+        required: false
+        default: ''
       repo:
         description: 'private source repo (owner/name)'
         required: true
         default: 'a01044007627-star/logixa'
       branch:
-        description: 'branch of the source repo that holds the file'
+        description: 'branch of the source repo that holds the files'
         required: true
         default: 'fix-550-board-speed'
 
@@ -42,24 +38,21 @@ jobs:
       - name: checkout this repo
         uses: actions/checkout@v4
 
-      - name: fetch the file from the private source repo
+      - name: fetch the files from the private source repo
         env:
           SRC_SRC: ${{ secrets.SRC_SRC }}
           REPO: ${{ inputs.repo }}
-          SRC: ${{ inputs.src }}
           BRANCH: ${{ inputs.branch }}
         run: |
           set -euo pipefail
           git clone --depth 1 --branch "$BRANCH" "https://x-access-token:$SRC_SRC@github.com/$REPO.git" src
-          test -s "src/$SRC" || { echo "::error::missing $SRC in $REPO"; exit 1; }
-          ls -l "src/$SRC"
+          ls -l src/tools | head -20
 
       - name: assemble the live site (nothing is removed until it is verified)
         env:
           LIVE: https://logixa-join-504.surge.sh
           DIRS: ${{ inputs.dirs }}
-          SRC: ${{ inputs.src }}
-          DEST: ${{ inputs.dest }}
+          PAIRS: ${{ inputs.pairs }}
           KEEP: ${{ inputs.keep }}
         run: |
           set -euo pipefail
@@ -80,11 +73,15 @@ jobs:
           done
           mkdir -p pub/diag
           for f in $KEEP; do
-            if [ "$f" = "$DEST" ]; then continue; fi
             curl -fsS --max-time 60 -o "pub/diag/$f" "$LIVE/diag/$f" || echo "keep: $f not on the live site (skipped)"
           done
-          cp "src/$SRC" "pub/diag/$DEST"
-          sha256sum "pub/diag/$DEST"
+          for p in $PAIRS; do
+            S="${p%%:*}"
+            D="${p##*:}"
+            test -s "src/$S" || { echo "::error::missing $S in the source repo"; exit 1; }
+            cp "src/$S" "pub/diag/$D"
+          done
+          sha256sum pub/diag/*
           ls -l pub/diag
 
       - name: verify every carried dir before publishing
@@ -125,7 +122,7 @@ jobs:
 
       - name: verify the live site byte for byte
         env:
-          DEST: ${{ inputs.dest }}
+          PAIRS: ${{ inputs.pairs }}
         run: |
           set -euo pipefail
           sleep 15
@@ -150,9 +147,13 @@ jobs:
               echo "ok $rel $size"
             fi
           done < <(find pub -type f ! -name CNAME ! -path '*/.surge/*' | sort)
-          want_sha=$(sha256sum "pub/diag/$DEST" | cut -d' ' -f1)
-          got_sha=$(curl -fsS --max-time 60 "$LIVE/diag/$DEST" | sha256sum | cut -d' ' -f1)
-          echo "sha want=$want_sha got=$got_sha"
-          [ "$want_sha" = "$got_sha" ] || { echo "::error::the published file content differs"; bad=1; }
+          for p in $PAIRS; do
+            S="${p%%:*}"
+            D="${p##*:}"
+            want_sha=$(sha256sum "src/$S" | cut -d' ' -f1)
+            got_sha=$(curl -fsS --max-time 60 "$LIVE/diag/$D" | sha256sum | cut -d' ' -f1)
+            echo "diag $D want=$want_sha got=$got_sha"
+            [ "$want_sha" = "$got_sha" ] || { echo "::error::$D content differs"; bad=1; }
+          done
           [ "$bad" = "0" ] || { echo "::error::published site does not match"; exit 1; }
-          echo "$LIVE/diag/$DEST" >> "$GITHUB_STEP_SUMMARY"
+          echo "$LIVE/diag/" >> "$GITHUB_STEP_SUMMARY"

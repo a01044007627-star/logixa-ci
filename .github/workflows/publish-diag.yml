@@ -15,6 +15,10 @@ on:
         description: 'private source repo (owner/name)'
         required: true
         default: 'a01044007627-star/logixa'
+      branch:
+        description: 'branch of the source repo that holds the file'
+        required: true
+        default: 'fix-550-board-speed'
 
 permissions:
   contents: read
@@ -35,9 +39,10 @@ jobs:
           SRC_SRC: ${{ secrets.SRC_SRC }}
           REPO: ${{ inputs.repo }}
           SRC: ${{ inputs.src }}
+          BRANCH: ${{ inputs.branch }}
         run: |
           set -euo pipefail
-          git clone --depth 1 "https://x-access-token:$SRC_SRC@github.com/$REPO.git" src
+          git clone --depth 1 --branch "$BRANCH" "https://x-access-token:$SRC_SRC@github.com/$REPO.git" src
           test -s "src/$SRC" || { echo "::error::missing $SRC in $REPO"; exit 1; }
           ls -l "src/$SRC"
 

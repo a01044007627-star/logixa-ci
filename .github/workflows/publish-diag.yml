@@ -1,0 +1,137 @@
+name: publish-diag
+
+on:
+  workflow_dispatch:
+    inputs:
+      dirs:
+        description: 'version dirs to carry (space separated)'
+        required: true
+        default: '603 602 601'
+      src:
+        description: 'path of the file inside the source repo to publish under /diag/'
+        required: true
+        default: 'tools/logixa-diag.bat'
+      repo:
+        description: 'private source repo (owner/name)'
+        required: true
+        default: 'a01044007627-star/logixa'
+
+permissions:
+  contents: read
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - name: checkout this repo
+        uses: actions/checkout@v4
+
+      - name: fetch the file from the private source repo
+        env:
+          SRC_SRC: ${{ secrets.SRC_SRC }}
+          REPO: ${{ inputs.repo }}
+          SRC: ${{ inputs.src }}
+        run: |
+          set -euo pipefail
+          git clone --depth 1 "https://x-access-token:$SRC_SRC@github.com/$REPO.git" src
+          test -s "src/$SRC" || { echo "::error::missing $SRC in $REPO"; exit 1; }
+          ls -l "src/$SRC"
+
+      - name: assemble the live site (nothing is removed until it is verified)
+        env:
+          LIVE: https://logixa-join-504.surge.sh
+          DIRS: ${{ inputs.dirs }}
+          SRC: ${{ inputs.src }}
+        run: |
+          set -euo pipefail
+          mkdir -p pub
+          for d in $DIRS; do
+            mkdir -p "pub/$d"
+            curl -fsS --max-time 60 -o "pub/$d/install-$d.bat" "$LIVE/$d/install-$d.bat"
+            V=$(grep -a '^set "VER=' "pub/$d/install-$d.bat" | tr -d '\r"' | cut -d= -f2)
+            test -n "$V" || { echo "::error::no VER in install-$d.bat"; exit 1; }
+            for i in 00 01 02 03; do
+              curl -fsS --retry 5 --retry-all-errors --max-time 300 -o "pub/$d/logixa-$V.part$i" "$LIVE/$d/logixa-$V.part$i"
+            done
+            curl -fsS --max-time 60 -o "pub/$d/zip.sha256" "$LIVE/$d/zip.sha256"
+            echo "carried $d ($V)"
+          done
+          for f in join-504.bat install-504c.bat; do
+            curl -fsS --max-time 60 -o "pub/$f" "$LIVE/$f"
+          done
+          mkdir -p pub/diag
+          cp "src/$SRC" pub/diag/logixa-diag.bat
+          sha256sum pub/diag/logixa-diag.bat
+          ls -l pub/diag
+
+      - name: verify every carried dir before publishing
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import hashlib, os, re, sys
+          ok = True
+          for d in sorted(os.listdir('pub')):
+              p = os.path.join('pub', d)
+              if not os.path.isdir(p) or d == 'diag':
+                  continue
+              txt = open(os.path.join(p, 'install-%s.bat' % d), 'rb').read().decode('utf-8', 'replace')
+              def f(k):
+                  m = re.search(r'^set "%s=([^"]*)"' % k, txt, re.M)
+                  return m.group(1).strip() if m else ''
+              ver, size, sha = f('VER'), int(f('SIZE')), f('SHA').lower()
+              want = open(os.path.join(p, 'zip.sha256')).read().split()[0].lower()
+              hs = hashlib.sha256()
+              parts = 0
+              for i in range(4):
+                  pf = os.path.join(p, 'logixa-%s.part%02d' % (ver, i))
+                  parts += os.path.getsize(pf)
+                  with open(pf, 'rb') as fh:
+                      for chunk in iter(lambda: fh.read(1 << 20), b''):
+                          hs.update(chunk)
+              h = hs.hexdigest()
+              good = h == want == sha and parts == size
+              print(d, ver, 'parts=' + str(parts), h, 'OK' if good else 'BAD')
+              ok = ok and good
+          sys.exit(0 if ok else 1)
+          PY
+
+      - name: publish the whole site
+        env:
+          SURGE_TOKEN: ${{ secrets.SURGE_TOKEN }}
+        run: npx --yes surge ./pub logixa-join-504.surge.sh --token "$SURGE_TOKEN"
+
+      - name: verify the live site byte for byte
+        run: |
+          set -euo pipefail
+          sleep 15
+          LIVE=https://logixa-join-504.surge.sh
+          bad=0
+          while IFS= read -r f; do
+            rel=${f#pub/}
+            want=$(wc -c < "$f")
+            code=000
+            size=0
+            for try in 1 2 3 4 5 6; do
+              got=$(curl -s -o /dev/null -w '%{http_code} %{size_download}' --max-time 300 "$LIVE/$rel")
+              code=${got%% *}
+              size=${got##* }
+              if [ "$code" = "200" ] && [ "$size" = "$want" ]; then break; fi
+              sleep 10
+            done
+            if [ "$code" != "200" ] || [ "$size" != "$want" ]; then
+              echo "MISMATCH $rel $code $size vs $want"
+              bad=1
+            else
+              echo "ok $rel $size"
+            fi
+          done < <(find pub -type f ! -name CNAME ! -path '*/.surge/*' | sort)
+          want_sha=$(sha256sum pub/diag/logixa-diag.bat | cut -d' ' -f1)
+          got_sha=$(curl -fsS --max-time 60 "$LIVE/diag/logixa-diag.bat" | sha256sum | cut -d' ' -f1)
+          echo "diag sha want=$want_sha got=$got_sha"
+          [ "$want_sha" = "$got_sha" ] || { echo "::error::diag file content differs"; bad=1; }
+          [ "$bad" = "0" ] || { echo "::error::published site does not match"; exit 1; }
+          echo "https://logixa-join-504.surge.sh/diag/logixa-diag.bat" >> "$GITHUB_STEP_SUMMARY"
